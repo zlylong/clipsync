@@ -13,6 +13,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -20,7 +21,13 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.widget.Toast
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
 import java.security.GeneralSecurityException
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -40,7 +47,7 @@ object SyncState {
         }
 }
 
-/** 保持与中转的连接。除网络回调外，所有逻辑都在主线程执行，因此无需加锁。 */
+/** 保持与中转的连接。除网络回调和文件传输外，所有逻辑都在主线程执行，因此无需加锁。 */
 class SyncService : Service() {
     private class Pending(val id: String, val frame: String)
 
@@ -49,6 +56,11 @@ class SyncService : Service() {
         .connectTimeout(15, TimeUnit.SECONDS)
         .pingInterval(50, TimeUnit.SECONDS)
         .build()
+
+    /** 文件逐个传输，结果交回主线程处理。 */
+    private val transfers = Executors.newSingleThreadExecutor()
+    private var files: FileTransfer? = null
+    private val downloading = mutableSetOf<String>()
 
     private lateinit var prefs: Prefs
     private lateinit var clipboard: ClipboardManager
@@ -104,10 +116,15 @@ class SyncService : Service() {
         connectivity = getSystemService(ConnectivityManager::class.java)
         prefs.pairing?.let {
             server = it.server
-            keys = Keys(Keys.decode(it.key))
+            val derived = Keys(Keys.decode(it.key))
+            keys = derived
+            files = FileTransfer(server, derived)
         }
-        getSystemService(NotificationManager::class.java).createNotificationChannel(
-            NotificationChannel(CHANNEL, getString(R.string.channel_name), NotificationManager.IMPORTANCE_LOW)
+        getSystemService(NotificationManager::class.java).createNotificationChannels(
+            listOf(
+                NotificationChannel(CHANNEL, getString(R.string.channel_name), NotificationManager.IMPORTANCE_LOW),
+                NotificationChannel(FILES, getString(R.string.channel_files), NotificationManager.IMPORTANCE_DEFAULT),
+            )
         )
         clipboard.addPrimaryClipChangedListener(clipListener)
         connectivity.registerDefaultNetworkCallback(networkCallback)
@@ -131,7 +148,10 @@ class SyncService : Service() {
         }
         outbox?.let {
             outbox = null
-            offer(it.text, it.manual)
+            when (it) {
+                is Outgoing.Text -> offer(it.text, it.manual)
+                is Outgoing.Data -> upload(it)
+            }
         }
         connect()
         return START_STICKY
@@ -145,6 +165,8 @@ class SyncService : Service() {
         dropSocket()
         main.removeCallbacksAndMessages(null)
         http.dispatcher.executorService.shutdown()
+        transfers.shutdownNow()
+        files?.cancel()
         SyncState.status = R.string.status_off
         super.onDestroy()
     }
@@ -237,6 +259,46 @@ class SyncService : Service() {
         if (connected && sentId != item.id && socket?.send(item.frame) == true) sentId = item.id
     }
 
+    private fun upload(item: Outgoing.Data) {
+        val files = files ?: return
+        val meta = FileMeta(System.currentTimeMillis(), Build.MODEL, prefs.deviceId, item.name, item.size)
+        // 之后补收到的旧内容不应覆盖刚发出的图片。
+        if (item.image) prefs.lastTs = meta.ts
+        transfer(item.name, R.string.sending_file) { progress ->
+            val result = try {
+                item.data.use { files.upload(item.image, meta, it, progress) }
+                R.string.toast_sent
+            } catch (error: FileTransfer.TooBigException) {
+                R.string.toast_too_big
+            } catch (error: IOException) {
+                Log.w(TAG, "upload failed", error)
+                R.string.toast_send_failed
+            }
+            main.post { toast(result) }
+        }
+    }
+
+    /** 在传输线程中执行 [work]，期间显示进度通知。 */
+    private fun transfer(name: String, title: Int, work: (progress: (Int) -> Unit) -> Unit) {
+        val manager = getSystemService(NotificationManager::class.java)
+        val builder = Notification.Builder(this, CHANNEL)
+            .setSmallIcon(R.drawable.ic_sync)
+            .setContentTitle(getString(title))
+            .setContentText(name)
+            .setOngoing(true)
+        try {
+            transfers.execute {
+                try {
+                    work { percent -> manager.notify(PROGRESS_ID, builder.setProgress(100, percent, false).build()) }
+                } finally {
+                    manager.cancel(PROGRESS_ID)
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            // 服务正在停止。
+        }
+    }
+
     private fun launchAutoSend() {
         val now = SystemClock.elapsedRealtime()
         if (isEcho() || now - lastLaunchAt < LAUNCH_GAP) return
@@ -263,6 +325,13 @@ class SyncService : Service() {
                     val clip = JSONObject(String(plain))
                     apply(clip.getString("text"), clip.getLong("ts"), frame.optBoolean("replay"))
                 }
+                "file", "image" -> {
+                    val keys = keys ?: return
+                    val label = FileTransfer.metaLabel(id)
+                    val plain = keys.decrypt(label, Keys.decode(frame.getString("n")), Keys.decode(frame.getString("c")))
+                    val image = frame.getString("t") == "image"
+                    receive(id, image, FileMeta.parse(String(plain)), frame.optBoolean("replay"))
+                }
             }
         } catch (error: JSONException) {
             Log.w(TAG, "ignored malformed message")
@@ -271,6 +340,70 @@ class SyncService : Service() {
         } catch (error: GeneralSecurityException) {
             Log.w(TAG, "ignored undecryptable message")
         }
+    }
+
+    private fun receive(id: String, image: Boolean, meta: FileMeta, replay: Boolean) {
+        val files = files ?: return
+        if (meta.from == prefs.deviceId || id in downloading || prefs.hasReceived(id)) return
+        if (image && replay && meta.ts <= prefs.lastTs) return
+        downloading += id
+        val before = prefs.lastTs
+        val name = if (image) getString(R.string.image) else meta.name
+        transfer(name, R.string.receiving_file) { progress ->
+            val temporary = File(cacheDir, "$id.part")
+            try {
+                temporary.outputStream().use { files.download(id, meta, it, progress) }
+                if (image) {
+                    val stored = storeImage(temporary, id)
+                    main.post {
+                        finished(id)
+                        // 下载期间有了更新的内容，就不再覆盖。
+                        if (prefs.lastTs == before) applyImage(stored, meta.ts)
+                    }
+                } else {
+                    val saved = Storage(this).save(temporary, meta.name)
+                    main.post {
+                        finished(id)
+                        notifyFile(id, getString(R.string.file_received, meta.device), meta.name, saved)
+                    }
+                }
+            } catch (error: IOException) {
+                main.post { failed(id, image, name, error) }
+            } catch (error: GeneralSecurityException) {
+                main.post { failed(id, image, name, error) }
+            } finally {
+                temporary.delete()
+            }
+        }
+    }
+
+    private fun finished(id: String) {
+        downloading -= id
+        prefs.addReceived(id)
+    }
+
+    /** 不记入已收到的列表：重连后中转会再次通知，届时重试。 */
+    private fun failed(id: String, image: Boolean, name: String, error: Exception) {
+        Log.w(TAG, "download failed", error)
+        downloading -= id
+        // 因停止同步而中止的不算失败。
+        if (!image && !transfers.isShutdown) notifyFile(id, getString(R.string.file_failed), name, null)
+    }
+
+    /** 剪贴板里只有图片的地址，所以图片要保留到下一张到来。 */
+    private fun storeImage(source: File, id: String): File {
+        val folder = File(cacheDir, "images")
+        folder.deleteRecursively()
+        folder.mkdirs()
+        return source.copyTo(File(folder, "$id.png"))
+    }
+
+    private fun applyImage(image: File, ts: Long) {
+        prefs.lastTs = ts
+        lastText = null
+        pending = null
+        lastWriteAt = SystemClock.elapsedRealtime()
+        clipboard.setPrimaryClip(ClipData.newUri(contentResolver, "ClipSync", Storage.share(this, image)))
     }
 
     private fun apply(text: String, ts: Long, replay: Boolean) {
@@ -315,6 +448,22 @@ class SyncService : Service() {
             .build()
     }
 
+    /** 收到或未能收到文件时的通知；点按可打开文件。 */
+    private fun notifyFile(id: String, title: String, name: String, file: Uri?) {
+        val builder = Notification.Builder(this, FILES)
+            .setSmallIcon(R.drawable.ic_sync)
+            .setContentTitle(title)
+            .setContentText(name)
+            .setAutoCancel(true)
+        if (file != null) {
+            val view = Intent(Intent.ACTION_VIEW)
+                .setDataAndType(file, Storage.mimeType(name))
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            builder.setContentIntent(activityIntent(id.hashCode(), Intent.createChooser(view, null)))
+        }
+        getSystemService(NotificationManager::class.java).notify(id, FILE_ID, builder.build())
+    }
+
     private fun activityIntent(code: Int, intent: Intent): PendingIntent =
         PendingIntent.getActivity(
             this, code, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
@@ -322,12 +471,18 @@ class SyncService : Service() {
 
     private fun toast(message: Int) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
 
-    private class Outgoing(val text: String, val manual: Boolean)
+    private sealed interface Outgoing {
+        class Text(val text: String, val manual: Boolean) : Outgoing
+        class Data(val image: Boolean, val name: String, val size: Long, val data: InputStream) : Outgoing
+    }
 
     companion object {
         private const val TAG = "ClipSync"
         private const val CHANNEL = "sync"
+        private const val FILES = "files"
         private const val NOTIFICATION_ID = 1
+        private const val PROGRESS_ID = 2
+        private const val FILE_ID = 3
         private const val MIN_BACKOFF = 1_000L
         private const val MAX_BACKOFF = 60_000L
         private const val ECHO_WINDOW = 1_500L
@@ -346,11 +501,23 @@ class SyncService : Service() {
         }
 
         /** 须在本应用处于前台时调用。返回需要提示的错误，成功时返回 null。 */
-        fun submit(context: Context, text: String, manual: Boolean): Int? {
+        fun submit(context: Context, text: String, manual: Boolean): Int? =
+            submit(context, Outgoing.Text(text, manual))
+
+        /** 成功时由服务负责关闭 [data]。 */
+        fun submitFile(context: Context, name: String, size: Long, data: InputStream): Int? =
+            submit(context, Outgoing.Data(false, name, size, data))
+
+        fun submitImage(context: Context, image: ByteArray): Int? {
+            val name = context.getString(R.string.image)
+            return submit(context, Outgoing.Data(true, name, image.size.toLong(), ByteArrayInputStream(image)))
+        }
+
+        private fun submit(context: Context, item: Outgoing): Int? {
             val prefs = Prefs(context)
             if (prefs.pairing == null) return R.string.status_unpaired
             if (!prefs.enabled) return R.string.status_off
-            outbox = Outgoing(text, manual)
+            outbox = item
             start(context)
             return null
         }

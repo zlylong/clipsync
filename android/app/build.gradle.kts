@@ -14,8 +14,8 @@ android {
         applicationId = "dev.clipsync.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.3.0"
     }
 
     signingConfigs {
@@ -51,6 +51,10 @@ android {
 }
 
 dependencies {
+    implementation("androidx.core:core:1.13.1")
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     testImplementation("junit:junit:4.13.2")
+    // Android 自带的 org.json 在单元测试中只是空壳。
+    testImplementation("org.json:json:20240303")
 }

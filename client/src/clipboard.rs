@@ -101,11 +101,21 @@ impl SystemClipboard {
 
     #[cfg(not(windows))]
     pub fn read(&mut self, images: bool) -> Result<Read, Error> {
-        match self.read_text()? {
-            // 读取图片的开销较大，只在剪贴板可能变化过时进行。
-            Read::Nothing if images && self.changes.take() => self.read_image(),
-            read => Ok(read),
+        use x11::Offer;
+        let read = match self.changes.check() {
+            Offer::Unchanged => Ok(Read::Unchanged),
+            Offer::Text => self.read_text(),
+            Offer::Image if images => self.read_image(),
+            Offer::Image | Offer::Nothing => Ok(Read::Nothing),
+            Offer::Unknown { try_image } => match self.read_text() {
+                Ok(Read::Nothing) if images && try_image => self.read_image(),
+                read => read,
+            },
+        };
+        if read.is_err() {
+            self.changes.retry();
         }
+        read
     }
 
     /// 写入不应被剪贴板历史、云剪贴板或其他同步工具记录的内容，例如配对链接。
@@ -205,75 +215,157 @@ mod win32 {
 #[cfg(not(windows))]
 mod x11 {
     use std::error::Error;
+    use std::thread::sleep;
     use std::time::{Duration, Instant};
 
     use x11rb::connection::Connection;
     use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
-    use x11rb::protocol::xproto::{ConnectionExt as _, CreateWindowAux, WindowClass};
+    use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, Window, WindowClass};
     use x11rb::protocol::Event;
     use x11rb::rust_connection::RustConnection;
+    use x11rb::{CURRENT_TIME, NONE};
 
-    /// Wayland 上无法得知剪贴板何时变化，只能定期检查。
-    const POLL: Duration = Duration::from_secs(2);
+    type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-    /// 判断剪贴板自上次检查后是否可能变化过。
+    /// Wayland 上无法得知剪贴板何时变化；读取图片的开销较大，所以隔一段时间才检查一次。
+    const IMAGE_POLL: Duration = Duration::from_secs(2);
+    const ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
+    const TEXT_TYPES: [&str; 5] = ["UTF8_STRING", "text/plain;charset=utf-8", "STRING", "TEXT", "text/plain"];
+
+    /// 剪贴板中有什么。
+    pub enum Offer {
+        Unchanged,
+        Nothing,
+        Text,
+        Image,
+        /// 无法得知，需要直接尝试读取。
+        Unknown { try_image: bool },
+    }
+
     pub enum Changes {
-        Watch { connection: RustConnection, changed: bool },
-        Poll(Option<Instant>),
+        Watch(Watch),
+        Poll { last_image: Option<Instant> },
     }
 
     impl Changes {
         pub fn new() -> Self {
-            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-                return Self::Poll(None);
+            if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+                if let Ok(watch) = Watch::new() {
+                    return Self::Watch(watch);
+                }
             }
-            match watch() {
-                Ok(connection) => Self::Watch { connection, changed: true },
-                Err(_) => Self::Poll(None),
+            Self::Poll { last_image: None }
+        }
+
+        pub fn check(&mut self) -> Offer {
+            match self {
+                Self::Watch(watch) => watch.check().unwrap_or_else(|_| {
+                    // 与 X 服务器的连接已断开。
+                    *self = Self::Poll { last_image: None };
+                    Offer::Unknown { try_image: true }
+                }),
+                Self::Poll { last_image } => {
+                    let try_image = last_image.is_none_or(|last| last.elapsed() >= IMAGE_POLL);
+                    if try_image {
+                        *last_image = Some(Instant::now());
+                    }
+                    Offer::Unknown { try_image }
+                }
             }
         }
 
-        pub fn take(&mut self) -> bool {
-            match self {
-                Self::Watch { connection, changed } => {
-                    loop {
-                        match connection.poll_for_event() {
-                            Ok(Some(Event::XfixesSelectionNotify(_))) => *changed = true,
-                            Ok(Some(_)) => {}
-                            Ok(None) => break,
-                            Err(_) => {
-                                *self = Self::Poll(None);
-                                return true;
-                            }
-                        }
-                    }
-                    std::mem::take(changed)
-                }
-                Self::Poll(last) => {
-                    let due = last.is_none_or(|last| last.elapsed() >= POLL);
-                    if due {
-                        *last = Some(Instant::now());
-                    }
-                    due
-                }
+        /// 读取失败后调用，下次检查时重新读取。
+        pub fn retry(&mut self) {
+            if let Self::Watch(watch) = self {
+                watch.changed = true;
             }
         }
     }
 
-    /// 让 X 服务器在剪贴板所有者变化时通知一个不可见的窗口。
-    fn watch() -> Result<RustConnection, Box<dyn Error>> {
-        let (connection, screen) = x11rb::connect(None)?;
-        let screen = &connection.setup().roots[screen];
-        let (root, visual) = (screen.root, screen.root_visual);
-        let window = connection.generate_id()?;
-        let class = WindowClass::INPUT_OUTPUT;
-        let options = CreateWindowAux::new();
-        connection.create_window(0, window, root, 0, 0, 1, 1, 0, class, visual, &options)?;
-        let clipboard = connection.intern_atom(false, b"CLIPBOARD")?.reply()?.atom;
-        connection.xfixes_query_version(5, 0)?.reply()?;
-        let mask = SelectionEventMask::SET_SELECTION_OWNER;
-        connection.xfixes_select_selection_input(window, clipboard, mask)?.check()?;
-        Ok(connection)
+    /// 由 X 服务器通知剪贴板的变化，并先询问有哪些类型再读取：
+    /// xclip 等程序不管对方要什么类型都会给出图片，直接索取文本会出错。
+    pub struct Watch {
+        connection: RustConnection,
+        window: Window,
+        clipboard: Atom,
+        targets: Atom,
+        property: Atom,
+        png: Atom,
+        text: Vec<Atom>,
+        changed: bool,
+    }
+
+    impl Watch {
+        fn new() -> Result<Self> {
+            let (connection, screen) = x11rb::connect(None)?;
+            let screen = &connection.setup().roots[screen];
+            let (root, visual) = (screen.root, screen.root_visual);
+            let window = connection.generate_id()?;
+            let class = WindowClass::INPUT_OUTPUT;
+            let options = CreateWindowAux::new();
+            connection.create_window(0, window, root, 0, 0, 1, 1, 0, class, visual, &options)?;
+
+            let atom = |name: &str| -> Result<Atom> {
+                Ok(connection.intern_atom(false, name.as_bytes())?.reply()?.atom)
+            };
+            let clipboard = atom("CLIPBOARD")?;
+            let targets = atom("TARGETS")?;
+            let property = atom("CLIPSYNC_TARGETS")?;
+            let png = atom("image/png")?;
+            let text = TEXT_TYPES.iter().map(|name| atom(name)).collect::<Result<Vec<_>>>()?;
+
+            connection.xfixes_query_version(5, 0)?.reply()?;
+            let mask = SelectionEventMask::SET_SELECTION_OWNER;
+            connection.xfixes_select_selection_input(window, clipboard, mask)?.check()?;
+            Ok(Self { connection, window, clipboard, targets, property, png, text, changed: true })
+        }
+
+        fn check(&mut self) -> Result<Offer> {
+            while let Some(event) = self.connection.poll_for_event()? {
+                self.changed |= matches!(event, Event::XfixesSelectionNotify(_));
+            }
+            if !std::mem::take(&mut self.changed) {
+                return Ok(Offer::Unchanged);
+            }
+            let Some(types) = self.types()? else {
+                // 对方没有回答，按文本试一次。
+                return Ok(Offer::Text);
+            };
+            Ok(if self.text.iter().any(|text| types.contains(text)) {
+                Offer::Text
+            } else if types.contains(&self.png) {
+                Offer::Image
+            } else {
+                Offer::Nothing
+            })
+        }
+
+        /// 询问剪贴板的所有者能提供哪些类型；超时返回 None。
+        fn types(&mut self) -> Result<Option<Vec<Atom>>> {
+            let (window, property) = (self.window, self.property);
+            self.connection
+                .convert_selection(window, self.clipboard, self.targets, property, CURRENT_TIME)?;
+            self.connection.flush()?;
+            let deadline = Instant::now() + ANSWER_TIMEOUT;
+            while Instant::now() < deadline {
+                match self.connection.poll_for_event()? {
+                    Some(Event::SelectionNotify(event)) if event.property == NONE => {
+                        return Ok(Some(Vec::new()));
+                    }
+                    Some(Event::SelectionNotify(_)) => {
+                        let reply = self
+                            .connection
+                            .get_property(true, window, property, AtomEnum::ANY, 0, 1024)?
+                            .reply()?;
+                        return Ok(Some(reply.value32().into_iter().flatten().collect()));
+                    }
+                    Some(Event::XfixesSelectionNotify(_)) => self.changed = true,
+                    Some(_) => {}
+                    None => sleep(Duration::from_millis(2)),
+                }
+            }
+            Ok(None)
+        }
     }
 }
 

@@ -89,10 +89,10 @@ export class Room extends DurableObject<Env> {
 
   async fetch(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname;
-    return path === "/ws" ? this.connect() : this.file(request, path);
+    return path === "/ws" ? this.join() : this.file(request, path);
   }
 
-  private async connect(): Promise<Response> {
+  private async join(): Promise<Response> {
     if (this.ctx.getWebSockets().length >= MAX_DEVICES) {
       return new Response("too many devices\n", { status: 429 });
     }

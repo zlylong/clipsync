@@ -1,5 +1,6 @@
 package dev.clipsync.app
 
+import java.security.GeneralSecurityException
 import java.security.SecureRandom
 import java.util.Base64
 import javax.crypto.Cipher
@@ -30,6 +31,17 @@ class Keys(key: ByteArray) {
     fun decrypt(id: String, nonce: ByteArray, sealed: ByteArray): ByteArray =
         cipher(Cipher.DECRYPT_MODE, id, nonce).doFinal(sealed)
 
+    /** 加密一块数据，nonce 放在密文之前。[label] 说明它的用途和位置，解密时必须相同。 */
+    fun sealBytes(label: String, plain: ByteArray): ByteArray {
+        val nonce = random(NONCE)
+        return nonce + encrypt(label, nonce, plain)
+    }
+
+    fun openBytes(label: String, sealed: ByteArray): ByteArray {
+        if (sealed.size < NONCE) throw GeneralSecurityException("truncated data")
+        return cipher(Cipher.DECRYPT_MODE, label, sealed.copyOf(NONCE)).doFinal(sealed, NONCE, sealed.size - NONCE)
+    }
+
     private fun cipher(mode: Int, id: String, nonce: ByteArray): Cipher =
         Cipher.getInstance("AES/GCM/NoPadding").apply {
             init(mode, enc, GCMParameterSpec(128, nonce))
@@ -37,6 +49,8 @@ class Keys(key: ByteArray) {
         }
 
     companion object {
+        private const val NONCE = 12
+
         fun encode(bytes: ByteArray): String =
             Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
 

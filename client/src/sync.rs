@@ -442,7 +442,6 @@ fn same_text(a: &str, b: &str) -> bool {
     a == b || a.replace("\r\n", "\n") == b.replace("\r\n", "\n")
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::same_text;

@@ -4,6 +4,12 @@
     <string name="send_to_devices">发送到我的设备</string>
     <string name="tile_label">发送剪贴板</string>
     <string name="channel_name">同步状态</string>
+    <string name="channel_files">收到的文件</string>
+    <string name="image">图片</string>
+    <string name="sending_file">正在发送</string>
+    <string name="receiving_file">正在接收</string>
+    <string name="file_received">收到来自 %1$s 的文件</string>
+    <string name="file_failed">文件未能接收，重新连接后会再试</string>
 
     <string name="status_unpaired">尚未配对</string>
     <string name="status_off">同步已关闭</string>
@@ -11,7 +17,16 @@
     <string name="status_connected">已连接</string>
     <string name="status_waiting">连接已断开，等待重试</string>
 
-    <string name="link_hint">粘贴配对链接 clipsync://pair?…</string>
+    <string name="folder_title">收到的文件存放在</string>
+    <string name="folder_downloads">下载/ClipSync</string>
+    <string name="folder_app">本应用的文件夹</string>
+    <string name="folder_change">更改存放位置</string>
+    <string name="folder_pick">选择文件夹</string>
+    <string name="folder_default">恢复默认位置</string>
+
+    <string name="scan">扫码配对</string>
+    <string name="scan_prompt">对准电脑上“添加设备”显示的二维码</string>
+    <string name="link_hint">或粘贴配对链接 clipsync://pair?…</string>
     <string name="pair">配对</string>
     <string name="pair_title">与这台服务器配对？</string>
     <string name="pair_message">%1$s\n\n之后你发送的剪贴板内容会同步给持有同一密钥的所有设备。只接受你自己生成的链接。</string>
@@ -19,7 +34,7 @@
     <string name="enable_sync">开启同步</string>
     <string name="send_now">发送当前剪贴板</string>
     <string name="battery">允许后台持续运行</string>
-    <string name="help">接收：开启同步后，其他设备复制的文本会自动写入本机剪贴板。\n\n发送：Android 10 起，系统禁止后台应用读取剪贴板，因此复制后需要任选一种方式发送：\n• 点通知里的“发送剪贴板”\n• 点快捷设置里的“发送剪贴板”磁贴\n• 选中文字后，在弹出菜单里选“发送到我的设备”\n• 在分享菜单里选 ClipSync</string>
+    <string name="help">接收：开启同步后，其他设备复制的文本和截图会自动写入本机剪贴板，发来的文件会自动保存。\n\n发送：Android 10 起，系统禁止后台应用读取剪贴板，因此复制后需要任选一种方式发送：\n• 点通知里的“发送剪贴板”\n• 点快捷设置里的“发送剪贴板”磁贴\n• 选中文字后，在弹出菜单里选“发送到我的设备”\n• 在分享菜单里选“发送到我的设备”\n\n分享图片时，它会进入其他设备的剪贴板；其他文件会直接发送，每个不超过 100 MB。</string>
     <string name="auto_on">自动发送（实验性）：权限已授予。</string>
     <string name="auto_off">自动发送（实验性）：未启用，方法见项目说明文档。</string>
 
@@ -27,5 +42,8 @@
     <string name="toast_queued">当前离线，连接后自动发送</string>
     <string name="toast_empty">剪贴板里没有文本</string>
     <string name="toast_too_big">内容过大，未发送</string>
+    <string name="toast_send_failed">发送失败，请检查网络后重试</string>
+    <string name="toast_unreadable">无法读取这个文件</string>
+    <string name="toast_no_picker">系统没有可用的文件夹选择界面</string>
     <string name="toast_bad_link">配对链接无效</string>
 </resources>

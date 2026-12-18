@@ -3,8 +3,17 @@ package dev.clipsync.app
 import android.app.Activity
 import android.content.ClipboardManager
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
+import android.util.Log
 import android.widget.Toast
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
 
 /**
  * 没有可见界面的发送入口：处理分享、文字选择菜单，以及通知和磁贴。
@@ -16,7 +25,11 @@ class SendActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         when (intent.action) {
-            Intent.ACTION_SEND -> finishWith(intent.getCharSequenceExtra(Intent.EXTRA_TEXT), manual = true)
+            Intent.ACTION_SEND -> {
+                val stream = sharedStream()
+                if (stream != null) finishWithStream(stream)
+                else finishWith(intent.getCharSequenceExtra(Intent.EXTRA_TEXT), manual = true)
+            }
             Intent.ACTION_PROCESS_TEXT ->
                 finishWith(intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT), manual = true)
         }
@@ -30,6 +43,74 @@ class SendActivity : Activity() {
         finishWith(text, manual = !auto)
     }
 
+    private fun sharedStream(): Uri? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(Intent.EXTRA_STREAM)
+        }
+
+    /** 图片会进入其他设备的剪贴板，其他类型作为文件发送。 */
+    private fun finishWithStream(uri: Uri) {
+        handled = true
+        val problem = try {
+            val image = if (intent.type?.startsWith("image/") == true) readImage(uri) else null
+            if (image != null) SyncService.submitImage(this, image) else submitFile(uri)
+        } catch (error: IOException) {
+            Log.w("ClipSync", "cannot read the shared file", error)
+            R.string.toast_unreadable
+        } catch (error: SecurityException) {
+            Log.w("ClipSync", "cannot read the shared file", error)
+            R.string.toast_unreadable
+        }
+        if (problem != null) Toast.makeText(this, problem, Toast.LENGTH_SHORT).show()
+        finish()
+    }
+
+    /** 电脑端只认识 PNG 和 JPEG，其他格式先转换；无法识别或过大时返回 null。 */
+    private fun readImage(uri: Uri): ByteArray? {
+        val info = describe(uri)
+        if (info.size > MAX_IMAGE) return null
+        val data = open(uri).use { it.readBytes() }
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
+        if (bounds.outMimeType == "image/png" || bounds.outMimeType == "image/jpeg") return data
+        val bitmap = BitmapFactory.decodeByteArray(data, 0, data.size) ?: return null
+        return ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
+    }
+
+    private fun submitFile(uri: Uri): Int? {
+        val info = describe(uri)
+        if (info.size > MAX_FILE) return R.string.toast_too_big
+        // 读取权限随本界面授予，但已经打开的流在界面关闭后仍可继续读取。
+        val stream = open(uri)
+        val problem = SyncService.submitFile(this, info.name, info.size, stream)
+        if (problem != null) stream.close()
+        return problem
+    }
+
+    private class FileInfo(val name: String, val size: Long)
+
+    private fun describe(uri: Uri): FileInfo {
+        var name = uri.lastPathSegment ?: "file"
+        var size = -1L
+        contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val nameColumn = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeColumn = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (nameColumn >= 0) cursor.getString(nameColumn)?.let { name = it }
+                if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) size = cursor.getLong(sizeColumn)
+            }
+        }
+        if (size < 0) size = contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1
+        if (size < 0) throw IOException("unknown size")
+        return FileInfo(name, size)
+    }
+
+    private fun open(uri: Uri): InputStream =
+        contentResolver.openInputStream(uri) ?: throw IOException("cannot open $uri")
+
     private fun finishWith(text: CharSequence?, manual: Boolean) {
         handled = true
         val problem =
@@ -41,5 +122,8 @@ class SendActivity : Activity() {
 
     companion object {
         const val EXTRA_AUTO = "auto"
+
+        /** 图片需要整个读入内存，更大的作为文件发送。 */
+        private const val MAX_IMAGE = 30_000_000L
     }
 }

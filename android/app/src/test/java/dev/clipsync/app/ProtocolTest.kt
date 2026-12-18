@@ -31,6 +31,37 @@ class ProtocolTest {
     }
 
     @Test
+    fun opensFileVectors() {
+        val sealedMeta =
+            "-QLukAwTFBKgMbpW4XMSGs_IYLbi_pwjfrduF06n64SSGElA0c1K3XGk4H4QoDA81dcaQi_BC77AY0ZsZijgQBSiyuRraeiH6YWxCMX1uARbtDRvTKmnE5ZnEeX6iQ"
+        val meta = keys.decrypt(FileTransfer.metaLabel(id), nonce, Keys.decode(sealedMeta))
+        assertEquals(FileMeta(1_700_000_000_000, "测试", "ab12", "报告.pdf", 5), FileMeta.parse(String(meta)))
+        val chunk = Keys.decode("ZGVmZ2hpamtsbW5v6kX2j0H1Jldns93UNHx3sJmsHCfV")
+        assertEquals("hello", String(keys.openBytes(FileTransfer.chunkLabel(id, 0, 1), chunk)))
+        assertThrows(GeneralSecurityException::class.java) {
+            keys.openBytes(FileTransfer.chunkLabel(id, 1, 2), chunk)
+        }
+        assertThrows(GeneralSecurityException::class.java) { keys.openBytes(id, chunk.copyOf(5)) }
+        assertEquals("往返", String(keys.openBytes("a", keys.sealBytes("a", "往返".toByteArray()))))
+    }
+
+    @Test
+    fun countsChunks() {
+        val sizes = listOf(0L, 1L, CHUNK.toLong(), CHUNK + 1L, MAX_FILE)
+        assertEquals(listOf(0, 1, 1, 2, 96), sizes.map(::chunkCount))
+    }
+
+    @Test
+    fun makesNamesSafe() {
+        assertEquals("报告 v1.2.pdf", Storage.safeName("报告 v1.2.pdf"))
+        assertEquals("passwd", Storage.safeName("../../etc/passwd"))
+        assertEquals("a.exe", Storage.safeName("C:\\Windows\\a.exe"))
+        assertEquals("a_b_.txt", Storage.safeName("a:b?.txt"))
+        assertEquals("file", Storage.safeName(".."))
+        assertEquals("长".repeat(60) + ".txt", Storage.safeName("长".repeat(200) + ".txt"))
+    }
+
+    @Test
     fun parsesPairingLinks() {
         val good = "clipsync://pair?key=$key&server=https://clip.example.com"
         assertEquals(Pairing("https://clip.example.com", key), Pairing.parse(" $good\n"))

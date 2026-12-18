@@ -4,12 +4,14 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
+import android.provider.DocumentsContract
 import android.provider.Settings
 import android.view.View
 import android.widget.Button
@@ -17,6 +19,7 @@ import android.widget.EditText
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import com.journeyapps.barcodescanner.CaptureActivity
 
 class MainActivity : Activity() {
     private lateinit var prefs: Prefs
@@ -32,6 +35,8 @@ class MainActivity : Activity() {
 
         enabled.setOnClickListener { setEnabled(enabled.isChecked) }
         findViewById<Button>(R.id.pair).setOnClickListener { confirmPairing(link.text.toString()) }
+        findViewById<Button>(R.id.scan).setOnClickListener { scan() }
+        findViewById<Button>(R.id.folder).setOnClickListener { chooseFolder() }
         findViewById<Button>(R.id.send).setOnClickListener { sendClipboard() }
         findViewById<Button>(R.id.battery).setOnClickListener { requestBatteryExemption() }
 
@@ -71,6 +76,7 @@ class MainActivity : Activity() {
         enabled.isEnabled = pairing != null
         enabled.isChecked = pairing != null && prefs.enabled
         findViewById<View>(R.id.battery).visibility = if (hasBatteryExemption()) View.GONE else View.VISIBLE
+        findViewById<TextView>(R.id.folder_path).text = folderName()
         findViewById<TextView>(R.id.auto)
             .setText(if (LogcatWatcher.isAllowed(this)) R.string.auto_on else R.string.auto_off)
     }
@@ -111,6 +117,70 @@ class MainActivity : Activity() {
             .show()
     }
 
+    /** 用内置的扫描界面识别二维码，不依赖 Google 服务。 */
+    @Suppress("DEPRECATION")
+    private fun scan() {
+        val intent = Intent(this, CaptureActivity::class.java)
+            .setAction("com.google.zxing.client.android.SCAN")
+            .putExtra("SCAN_FORMATS", "QR_CODE")
+            .putExtra("PROMPT_MESSAGE", getString(R.string.scan_prompt))
+            .putExtra("BEEP_ENABLED", false)
+            .putExtra("SCAN_ORIENTATION_LOCKED", false)
+        startActivityForResult(intent, REQUEST_SCAN)
+    }
+
+    private fun chooseFolder() {
+        if (prefs.folder == null) return pickFolder()
+        AlertDialog.Builder(this)
+            .setTitle(R.string.folder_title)
+            .setItems(arrayOf(getString(R.string.folder_pick), getString(R.string.folder_default))) { _, which ->
+                if (which == 0) pickFolder() else setFolder(null)
+            }
+            .show()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun pickFolder() {
+        try {
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQUEST_FOLDER)
+        } catch (_: ActivityNotFoundException) {
+            toast(R.string.toast_no_picker)
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK) return
+        when (requestCode) {
+            REQUEST_SCAN -> data?.getStringExtra("SCAN_RESULT")?.let(::confirmPairing)
+            REQUEST_FOLDER -> data?.data?.let(::setFolder)
+        }
+    }
+
+    private fun setFolder(folder: Uri?) {
+        val access = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        for (old in contentResolver.persistedUriPermissions) {
+            if (old.uri != folder) contentResolver.releasePersistableUriPermission(old.uri, access)
+        }
+        // 重启手机后仍能写入这个文件夹。
+        if (folder != null) contentResolver.takePersistableUriPermission(folder, access)
+        prefs.folder = folder?.toString()
+        render()
+    }
+
+    /** 文件夹的可读名称，例如“Documents/ClipSync”。 */
+    private fun folderName(): String {
+        val folder = prefs.folder
+        if (folder != null) {
+            val path = DocumentsContract.getTreeDocumentId(Uri.parse(folder))
+            return path.substringAfter(':').ifEmpty { path }
+        }
+        val inDownloads = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+        return getString(if (inDownloads) R.string.folder_downloads else R.string.folder_app)
+    }
+
     private fun hasBatteryExemption() =
         getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
 
@@ -122,4 +192,9 @@ class MainActivity : Activity() {
     }
 
     private fun toast(message: Int) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+
+    private companion object {
+        const val REQUEST_SCAN = 1
+        const val REQUEST_FOLDER = 2
+    }
 }
