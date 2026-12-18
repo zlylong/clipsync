@@ -87,12 +87,15 @@ for name in a b c; do
   count=$(grep -c '发送 ' "$tmp/$name.log")
   [ "$count" = 1 ] || { echo "FAILED: $name sent $count clips, expected 1" >&2; exit 1; }
 done
+
 # ---- 图片 ----
+pixels() { convert "png:$1" -depth 8 rgb:-; }
 same_image() { # <显示器> <文件>
-  DISPLAY=$1 timeout 2 xclip -selection clipboard -t image/png -o > "$tmp/got.png" 2> /dev/null \
-    && [ "$(compare -metric AE "$tmp/got.png" "$2" null: 2>&1)" = 0 ]
+  DISPLAY=$1 timeout 2 xclip -selection clipboard -t image/png -o > "$tmp/got.png" \
+    && cmp <(pixels "$tmp/got.png") <(pixels "$2")
 }
-convert -size 640x400 plasma:fractal "$tmp/shot.png"
+# 与截图一样每通道 8 位；ImageMagick 默认会生成 16 位的图片。
+convert -size 640x400 plasma:fractal -depth 8 "$tmp/shot.png"
 DISPLAY=:91 xclip -selection clipboard -t image/png -i "$tmp/shot.png" > /dev/null 2>&1
 wait_for "image: a -> b" same_image :92 "$tmp/shot.png"
 wait_for "image: a -> c" same_image :93 "$tmp/shot.png"
