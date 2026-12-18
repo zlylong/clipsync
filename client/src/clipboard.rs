@@ -382,4 +382,49 @@ mod tests {
         assert_eq!(decoded.fingerprint(), image.fingerprint());
         assert!(Image::decode(b"not an image").is_err());
     }
+
+    /// 会改写系统剪贴板，所以只在 CI 中执行。
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn exchanges_images_with_other_programs() {
+        let powershell = |script: &str| {
+            let script = format!(
+                "$ErrorActionPreference = 'Stop'
+                Add-Type -AssemblyName System.Windows.Forms, System.Drawing; {script}"
+            );
+            let output = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-STA", "-Command", &script])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        let mut clipboard = SystemClipboard::new().unwrap();
+
+        // 与截图相同：另一个程序放入一张没有透明度的位图。
+        powershell(
+            "$b = New-Object Drawing.Bitmap 5, 3, ([Drawing.Imaging.PixelFormat]::Format24bppRgb)
+            $b.SetPixel(1, 0, [Drawing.Color]::FromArgb(10, 20, 30))
+            [Windows.Forms.Clipboard]::SetImage($b)",
+        );
+        let Ok(Read::Image(shot)) = clipboard.read(true) else { panic!("没有读到图片") };
+        assert_eq!((shot.width, shot.height), (5, 3));
+        assert_eq!(shot.pixels[..8], [0, 0, 0, 255, 10, 20, 30, 255]);
+        assert!(matches!(clipboard.read(true), Ok(Read::Unchanged)));
+
+        let mut image = shot.clone();
+        image.pixels[4..8].copy_from_slice(&[200, 100, 50, 255]);
+        let fingerprint = clipboard.write_image(&image).unwrap();
+        let Ok(Read::Image(stored)) = clipboard.read(true) else { panic!("没有读到写入的图片") };
+        assert_eq!(stored.fingerprint(), fingerprint);
+        let pasted = powershell(
+            "$b = [Windows.Forms.Clipboard]::GetImage(); $c = $b.GetPixel(1, 0)
+            \"$($b.Width)x$($b.Height) $($c.R),$($c.G),$($c.B)\"",
+        );
+        assert_eq!(pasted, "5x3 200,100,50");
+
+        clipboard.write("文本").unwrap();
+        assert!(matches!(clipboard.read(true), Ok(Read::Text(text)) if text == "文本"));
+    }
 }

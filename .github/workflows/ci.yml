@@ -64,6 +64,9 @@ jobs:
       - name: Test
         if: matrix.native
         run: cargo test --target ${{ matrix.target }}
+      - name: Test the Windows clipboard
+        if: matrix.name == 'windows-x64'
+        run: cargo test --lib --target ${{ matrix.target }} -- --ignored --nocapture
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
       - name: Package

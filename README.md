@@ -1,10 +1,10 @@
 # ClipSync
 
-在 Linux、Windows 和 Android 之间同步剪贴板文本。用你自己的 Cloudflare Worker 中转，内容端到端加密，推送到 Git 即可自动部署。
+在 Linux、Windows 和 Android 之间同步剪贴板中的文本和截图，并互相发送文件。用你自己的 Cloudflare Worker 中转，内容端到端加密，推送到 Git 即可自动部署。
 
 ```
 Linux (Rust) ──┐
-Windows (Rust) ─┼── WebSocket（密文）── Cloudflare Worker + Durable Object
+Windows (Rust) ─┼── WebSocket / HTTPS（密文）── Cloudflare Worker + Durable Object
 Android (Kotlin)┘
 ```
 
@@ -13,7 +13,7 @@ Android (Kotlin)┘
 | `worker/` | 中转服务（TypeScript） |
 | `client/` | Linux 和 Windows 客户端（Rust，同一套代码） |
 | `android/` | Android 应用（Kotlin，Android 8.0 以上） |
-| `scripts/e2e.sh` | 多端联调测试，CI 会自动执行 |
+| `scripts/` | deb 打包脚本和多端联调测试，由 CI 执行 |
 
 ## 1. 部署 Worker
 
@@ -43,15 +43,16 @@ Android (Kotlin)┘
 
 ## 2. 获取客户端
 
-推送到 `main` 后，在 GitHub Actions 的 **CI** 运行结果里下载：
+在仓库的 **Releases** 页面下载；每次推送到 `main` 后的最新构建，也可以在 GitHub Actions 的 **CI** 运行结果里下载：
 
 | 产物 | 适用 |
 | --- | --- |
-| `clipsync-linux-x64`、`clipsync-linux-arm64` | Linux |
-| `clipsync-windows-x64` | Windows（ARM 版 Windows 11 可通过系统自带的 x64 模拟运行） |
+| `clipsync-linux-x64`、`clipsync-linux-arm64` | Linux，内含 deb 安装包和免安装的 tar.gz |
+| `clipsync-windows-x64` | 使用 Intel 或 AMD 处理器的 Windows |
+| `clipsync-windows-arm64` | ARM 版 Windows 11 |
 | `clipsync-android` | Android APK |
 
-推送 `v0.1.0` 这样的标签，会自动创建包含以上文件的 GitHub Release。
+推送 `v1.0.0` 这样的标签，会自动创建包含以上文件的 GitHub Release。
 
 也可以自行编译客户端：`cd client && cargo build --release`，需要 Rust 1.92 以上。
 
@@ -59,7 +60,7 @@ Android (Kotlin)┘
 
 ### Windows
 
-1. 解压 `clipsync-windows-x64`，把 `clipsyncw.exe` 和 `clipsync.exe` 放到同一个固定目录，例如 `C:\Users\<用户名>\ClipSync`。
+1. 解压下载的压缩包，把 `clipsyncw.exe` 和 `clipsync.exe` 放到同一个固定目录，例如 `C:\Users\<用户名>\ClipSync`。
 2. 双击 `clipsyncw.exe`。第一台设备填写 Worker 地址并点“创建”；如果已有配对好的设备，就粘贴配对链接并点“配对”。
 3. 打开“登录时自动启动”。
 
@@ -77,6 +78,14 @@ Windows 11 默认把新图标收进 `^` 菜单，把它拖到任务栏上即可�
 下面的命令行方式在 Windows 上同样可用。
 
 ### Linux 或命令行
+
+Debian、Ubuntu 及其衍生版可以安装 deb 包（在下载目录中执行，ARM 设备把 `amd64` 换成 `arm64`）：
+
+```
+sudo apt install ./clipsync_1.0.0_amd64.deb
+```
+
+其他发行版解压 `tar.gz`，把 `clipsync` 放到 `PATH` 中的固定目录。
 
 在第一台电脑上生成密钥：
 
@@ -96,11 +105,29 @@ clipsync install
 
 ### Android
 
-安装 APK，用相机扫描二维码并确认。如果相机不识别这种链接，就把链接粘贴到应用里，点“配对”。
+安装 APK 并打开应用，点“扫码配对”，对准电脑上的二维码并确认。也可以把配对链接粘贴到应用里，点“配对”。
 
 ### 其他命令
 
 `clipsync link` 再次显示链接，`clipsync run` 在前台运行以查看日志，`clipsync stop` 停止，`clipsync uninstall` 取消自动启动。后台日志在 `~/.config/clipsync/clipsync.log`（Windows 为 `%APPDATA%\clipsync\clipsync.log`），其中不含剪贴板内容。
+
+## 4. 发送文件和截图
+
+**截图和图片**：在电脑上截图到剪贴板，或复制图片，就会自动同步到其他设备的剪贴板，可以直接粘贴。不需要时可在 Windows 设置窗口中关闭“同步截图和图片”。
+
+**文件**：发送给所有其他已配对的设备，由它们自动保存。
+
+| 系统 | 发送方式 | 默认存放位置 | 更改位置 |
+| --- | --- | --- | --- |
+| Windows | 右键点文件，选“发送到我的设备（ClipSync）” | `下载\ClipSync` | 设置窗口的“文件”一栏 |
+| Linux | `clipsync send <文件>...` | `下载/ClipSync` | `clipsync folder <路径>` |
+| Android | 分享文件，选“发送到我的设备” | `下载/ClipSync`（Android 8 和 9 为应用自己的文件夹） | 应用中的“更改存放位置” |
+
+- 单个文件不超过 100 MB，这是 Cloudflare 免费和 Pro 套餐对单次上传的上限。
+- 中转只把文件保留 1 小时，离线更久的设备收不到。保留中的文件合计超过 500 MB 时，先删除最旧的。
+- 不能发送文件夹，请先压缩。
+- Windows 11 中，这个菜单项在“显示更多选项”里，按住 Shift 点右键可以直接看到。一次最多选 15 个文件。如果移动了 `clipsyncw.exe`，请在设置窗口中重新打开这一项。
+- 从 Android 分享图片时，图片会进入其他设备的剪贴板；超过 30 MB 的图片作为文件发送。
 
 ## Android 的限制
 
@@ -109,7 +136,9 @@ clipsync install
 - 通知里的“发送剪贴板”
 - 快捷设置里的“发送剪贴板”磁贴（需先手动添加）
 - 选中文字后，在弹出菜单里选“发送到我的设备”
-- 分享菜单里的 ClipSync
+- 在分享菜单里选“发送到我的设备”
+
+收到的截图和文件会自动处理。手机上的截图需要从分享菜单发送，系统同样不允许后台读取。
 
 另外请在应用里点“允许后台持续运行”，否则息屏后系统可能断开连接。部分厂商的系统还需要在设置中允许自启动。
 
@@ -128,13 +157,15 @@ adb shell am force-stop dev.clipsync.app
 ## Linux 的限制
 
 - X11，以及支持 data-control 协议的 Wayland 桌面（如 KDE Plasma、Sway、Hyprland）可以直接使用。
+- 在 Wayland 上每 2 秒检查一次剪贴板中的图片，因此截图可能稍晚才同步。
 - GNOME 的 Wayland 会话可能不提供该协议，这时会改走 XWayland，能否及时感知变化取决于桌面本身。若不正常，请改用 X11 会话。
 
 ## 安全
 
 - 密钥是随机生成的 256 位数据，只存在于你的设备和配对链接中。**配对链接等同于密码。**
-- 内容用 AES-256-GCM 加密。加密密钥和连接令牌由 HKDF-SHA256 分别派生，Worker 只见到令牌和密文，无法解密。Cloudflare 仍能看到连接的 IP、时间和内容大小。
-- 为了让刚上线的设备补收，Worker 会把最近一条密文保留 1 小时。可在 `wrangler.jsonc` 中修改 `CLIP_TTL_SECONDS`，设为 `"0"` 则不保存。
+- 文本、图片和文件（包括文件名）都用 AES-256-GCM 加密。加密密钥和连接令牌由 HKDF-SHA256 分别派生，Worker 只见到令牌和密文，无法解密。Cloudflare 仍能看到连接的 IP、时间和内容大小。
+- 为了让刚上线的设备补收，Worker 会把最近一条密文保留 1 小时。可在 `wrangler.jsonc` 中修改 `CLIP_TTL_SECONDS`，设为 `"0"` 则不保存。图片和文件的密文默认也保留 1 小时，由 `FILE_TTL_SECONDS` 控制，设为 `"0"` 则禁用图片和文件传输。
+- 收到的文件来自你自己的设备，但不会经过病毒扫描，打开前请自行确认。
 - 带有“不要记录”标记的内容不会自动发送（Windows 和 Android）。Linux 客户端无法识别这种标记，**从密码管理器复制的密码会被同步**。
 - 如果某台设备丢失，请在一台电脑上执行 `clipsync init <地址> --force` 生成新密钥，再重新配对所有设备。
 
@@ -148,7 +179,8 @@ npx wrangler secret put ALLOWED_ROOMS
 
 ## 其他限制
 
-- 只同步文本，不支持图片和文件。单条内容加密后上限约 1 MB，相当于约 700 KB 文本。
+- 单条文本加密后上限约 1 MB，相当于约 700 KB 文本。
+- Cloudflare 免费套餐对每天的请求数和写入次数有限额，个人日常使用一般远达不到。
 - 启动时已在剪贴板里的内容不会发送，只同步之后的变化。
 - 同一密钥最多同时连接 32 台设备。
 
@@ -170,7 +202,7 @@ base64 -w0 release.p12
 cd worker && npm install && npm run dev     # 本地中转，http://127.0.0.1:8787
 cd worker && npm test                       # 另开终端，对本地中转做集成测试
 cd client && cargo test
-bash scripts/e2e.sh "$PWD/client/target/release/clipsync"   # 需要 Xvfb 和 xclip
+bash scripts/e2e.sh "$PWD/client/target/release/clipsync"   # 需要 Xvfb、xclip 和 ImageMagick
 ```
 
 `client/src/protocol.rs` 和 `android/.../Protocol.kt` 实现同一套加密格式，修改时必须同步，两边的单元测试使用同一组向量。
