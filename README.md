@@ -53,9 +53,30 @@ Android (Kotlin)┘
 
 推送 `v0.1.0` 这样的标签，会自动创建包含以上文件的 GitHub Release。
 
-也可以自行编译客户端：`cd client && cargo build --release`，需要 Rust 1.89 以上。
+也可以自行编译客户端：`cd client && cargo build --release`，需要 Rust 1.92 以上。
 
 ## 3. 配对
+
+### Windows
+
+1. 解压 `clipsync-windows-x64`，把 `clipsyncw.exe` 和 `clipsync.exe` 放到同一个固定目录，例如 `C:\Users\<用户名>\ClipSync`。
+2. 双击 `clipsyncw.exe`。第一台设备填写 Worker 地址并点“创建”；如果已有配对好的设备，就粘贴配对链接并点“配对”。
+3. 打开“登录时自动启动”。
+
+关闭窗口后，程序继续在任务栏右侧的托盘中运行。左键点图标打开设置，右键可以暂停或退出。图标的颜色和形状表示状态：
+
+| 图标 | 状态 |
+| --- | --- |
+| 蓝色剪贴板 | 已连接 |
+| 灰色剪贴板 | 正在连接，或尚未配对 |
+| 灰色暂停符号 | 已暂停，重启后仍保持暂停 |
+| 橙色感叹号 | 连接断开或无法同步，设置窗口中会显示原因 |
+
+Windows 11 默认把新图标收进 `^` 菜单，把它拖到任务栏上即可一直显示。设置窗口需要 Microsoft Edge WebView2 运行时，Windows 11 通常已自带。
+
+下面的命令行方式在 Windows 上同样可用。
+
+### Linux 或命令行
 
 在第一台电脑上生成密钥：
 
@@ -73,11 +94,13 @@ clipsync pair "clipsync://pair?key=...&server=..."
 clipsync install
 ```
 
-在手机上安装 APK，用相机扫描二维码并确认。如果相机不识别这种链接，就把链接粘贴到应用里，点“配对”。
+### Android
 
-Windows 上请把 `clipsync.exe` 和 `clipsyncw.exe` 放在同一个固定目录，再执行 `install`。后者是没有窗口的后台版本。
+安装 APK，用相机扫描二维码并确认。如果相机不识别这种链接，就把链接粘贴到应用里，点“配对”。
 
-其他命令：`clipsync link` 再次显示链接，`clipsync run` 在前台运行以查看日志，`clipsync stop` 停止，`clipsync uninstall` 取消自动启动。后台日志在 `~/.config/clipsync/clipsync.log`（Windows 为 `%APPDATA%\clipsync\clipsync.log`），其中不含剪贴板内容。
+### 其他命令
+
+`clipsync link` 再次显示链接，`clipsync run` 在前台运行以查看日志，`clipsync stop` 停止，`clipsync uninstall` 取消自动启动。后台日志在 `~/.config/clipsync/clipsync.log`（Windows 为 `%APPDATA%\clipsync\clipsync.log`），其中不含剪贴板内容。
 
 ## Android 的限制
 

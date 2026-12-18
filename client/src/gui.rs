@@ -26,7 +26,7 @@ use crate::log::log;
 use crate::{autostart, instance, signal, sync};
 
 const PAGE: &str = include_str!("../ui/settings.html");
-const WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(460.0, 700.0);
+const WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(460.0, 680.0);
 const TRAY_ICON_SIZE: u32 = 32;
 const WINDOW_ICON_SIZE: u32 = 64;
 const MAX_DEVICE_NAME: usize = 40;
@@ -46,7 +46,10 @@ enum UserEvent {
 #[derive(Deserialize)]
 #[serde(tag = "cmd", rename_all = "camelCase")]
 enum Command {
+    /// 页面脚本已加载，可以接收状态。
     Ready,
+    /// 首次渲染完成，可以显示窗口。
+    Shown,
     Create { server: String },
     Pair { link: String },
     Unpair,
@@ -392,7 +395,7 @@ impl App {
             return;
         }
         match self.open_settings(target) {
-            // 页面加载完成后会发来 ready，那时才显示窗口，避免白屏。
+            // 页面完成首次渲染后会发来 shown，那时才显示窗口，避免闪现空白页。
             Ok(settings) => self.settings = Some(settings),
             Err(error) => {
                 log(format!("无法打开设置窗口：{error:#}"));
@@ -481,9 +484,13 @@ impl App {
             Command::Ready => {
                 if let Some(settings) = &mut self.settings {
                     settings.ready = true;
-                    settings.reveal();
                 }
                 self.refresh();
+            }
+            Command::Shown => {
+                if let Some(settings) = &self.settings {
+                    settings.reveal();
+                }
             }
             Command::Create { server } => {
                 self.adopt(Config::generate(&server)?)?;

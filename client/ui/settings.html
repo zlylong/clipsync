@@ -172,7 +172,7 @@
     <h1 id="share-title">添加设备</h1>
     <p class="muted small">用手机相机扫码，或在另一台电脑上粘贴链接。链接包含密钥，等同于密码，不要截图外传。</p>
     <svg id="qr" role="img" aria-label="配对二维码"><path fill="#000"/></svg>
-    <div class="actions"><button id="copy">复制链接</button><button class="primary" data-close>完成</button></div>
+    <div class="actions"><button id="copy">复制链接</button><button class="primary" data-close autofocus>完成</button></div>
   </dialog>
 
   <dialog id="unpair-dialog" aria-labelledby="unpair-title">
@@ -184,7 +184,10 @@
 <script>
   "use strict";
   const $ = (id) => document.getElementById(id);
-  const send = (message) => window.ipc?.postMessage(JSON.stringify(message));
+  function send(message) {
+    $("notice").hidePopover(); // 旧提示与新操作无关
+    window.ipc?.postMessage(JSON.stringify(message));
+  }
   const TITLES = {
     unpaired: "尚未配对", paused: "已暂停", connecting: "正在连接…",
     connected: "已连接", waiting: "连接已断开", error: "无法同步",
@@ -211,6 +214,7 @@
 
   /* 以下三个函数由程序调用。 */
   function render(next) {
+    const first = state === null;
     state = next;
     const paired = next.state !== "unpaired";
     $("status").dataset.state = next.state;
@@ -227,6 +231,7 @@
     if (document.activeElement !== $("device")) $("device").value = next.device;
     $("version").textContent = `ClipSync ${next.version}`;
     renderLast();
+    if (first) send({ cmd: "shown" });
   }
 
   function notice(text) {
