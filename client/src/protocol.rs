@@ -116,7 +116,7 @@ pub fn decode_key(text: &str) -> Result<[u8; 32]> {
         .ok_or_else(|| anyhow!("密钥格式错误"))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

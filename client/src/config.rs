@@ -15,15 +15,28 @@ pub struct Config {
     pub key: String,
     /// 本机名称，会加密后随内容发送。
     pub device: String,
+    /// 是否发送本机复制的内容。
+    #[serde(default = "enabled")]
+    pub send: bool,
+    /// 是否接收其他设备的内容。
+    #[serde(default = "enabled")]
+    pub receive: bool,
+    /// 在 Windows 界面中暂停了同步；重启后仍然有效。
+    #[serde(default)]
+    pub paused: bool,
+}
+
+fn enabled() -> bool {
+    true
 }
 
 impl Config {
+    fn new(server: String, key: String) -> Self {
+        Self { server, key, device: device_name(), send: true, receive: true, paused: false }
+    }
+
     pub fn generate(server: &str) -> Result<Self> {
-        Ok(Self {
-            server: normalize_server(server)?,
-            key: encode_key(&random::<32>()?),
-            device: device_name(),
-        })
+        Ok(Self::new(normalize_server(server)?, encode_key(&random::<32>()?)))
     }
 
     pub fn from_link(link: &str) -> Result<Self> {
@@ -41,11 +54,7 @@ impl Config {
         };
         let key = field("key")?;
         decode_key(key)?;
-        Ok(Self {
-            server: normalize_server(field("server")?)?,
-            key: key.to_string(),
-            device: device_name(),
-        })
+        Ok(Self::new(normalize_server(field("server")?)?, key.to_string()))
     }
 
     /// 服务器地址只含 scheme、主机和端口，无需转义即可放进查询串。
@@ -79,6 +88,16 @@ pub fn config_dir() -> Result<PathBuf> {
         return Ok(dir);
     }
     Ok(user_config_base()?.join("clipsync"))
+}
+
+/// 浏览器组件的缓存目录：体积较大，不放进会漫游的 %APPDATA%。
+#[cfg(windows)]
+pub fn cache_dir() -> Result<PathBuf> {
+    if std::env::var_os("CLIPSYNC_CONFIG_DIR").is_some() {
+        return Ok(config_dir()?.join("webview"));
+    }
+    let base = env_path("LOCALAPPDATA").ok_or_else(|| anyhow!("找不到本地数据目录"))?;
+    Ok(base.join("clipsync").join("webview"))
 }
 
 /// Windows 为 %APPDATA%，Linux 为 $XDG_CONFIG_HOME 或 ~/.config。
@@ -159,5 +178,12 @@ mod tests {
         assert_eq!(Config::from_link(&config.link()).unwrap(), config);
         assert!(Config::from_link("clipsync://pair?key=short&server=https://a").is_err());
         assert!(Config::from_link("https://a.example.com").is_err());
+    }
+
+    #[test]
+    fn reads_configs_written_by_older_versions() {
+        let config: Config =
+            serde_json::from_str(r#"{"server":"https://a","key":"k","device":"d"}"#).unwrap();
+        assert!(config.send && config.receive && !config.paused);
     }
 }

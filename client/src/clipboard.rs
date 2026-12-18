@@ -42,6 +42,18 @@ impl SystemClipboard {
         self.read_text()
     }
 
+    /// 写入不应被剪贴板历史、云剪贴板或其他同步工具记录的内容，例如配对链接。
+    #[cfg(windows)]
+    pub fn write_private(&mut self, text: &str) -> Result<(), Error> {
+        use arboard::SetExtWindows;
+        self.inner
+            .set()
+            .exclude_from_monitoring()
+            .exclude_from_cloud()
+            .exclude_from_history()
+            .text(text)
+    }
+
     fn read_text(&mut self) -> Result<Read, Error> {
         match self.inner.get_text() {
             Ok(text) if text.is_empty() => Ok(Read::NoText),

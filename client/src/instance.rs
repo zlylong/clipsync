@@ -1,11 +1,11 @@
 //! 保证同一用户只有一个客户端在运行。
 
 use std::fs::{self, File, TryLockError};
-use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{bail, Result};
 
+use crate::autostart::command;
 use crate::config::config_dir;
 
 /// 持有期间独占；进程退出（包括崩溃）时由系统自动释放。
@@ -19,12 +19,8 @@ pub fn acquire(replace: bool) -> Result<Guard> {
         return Ok(guard);
     }
     if replace {
-        kill_running()?;
-        for _ in 0..30 {
-            std::thread::sleep(Duration::from_millis(100));
-            if let Some(guard) = try_acquire()? {
-                return Ok(guard);
-            }
+        if let Some(guard) = end_running()? {
+            return Ok(guard);
         }
     }
     bail!("clipsync 已在运行；可先执行 clipsync stop")
@@ -35,8 +31,31 @@ pub fn stop() -> Result<bool> {
     if try_acquire()?.is_some() {
         return Ok(false);
     }
-    kill_running()?;
+    end_running()?;
     Ok(true)
+}
+
+/// 结束正在运行的实例，并取得它释放的锁。
+fn end_running() -> Result<Option<Guard>> {
+    // 图形界面可以自行退出，这样托盘图标会立即消失。
+    #[cfg(windows)]
+    if crate::signal::raise(crate::signal::QUIT) {
+        if let Some(guard) = wait_for_lock()? {
+            return Ok(Some(guard));
+        }
+    }
+    kill_running()?;
+    wait_for_lock()
+}
+
+fn wait_for_lock() -> Result<Option<Guard>> {
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(100));
+        if let Some(guard) = try_acquire()? {
+            return Ok(Some(guard));
+        }
+    }
+    Ok(None)
 }
 
 fn try_acquire() -> Result<Option<Guard>> {
@@ -62,9 +81,9 @@ fn kill_running() -> Result<()> {
     let pid: u32 = fs::read_to_string(config_dir()?.join("clipsync.pid"))?.trim().parse()?;
     let pid = pid.to_string();
     let output = if cfg!(windows) {
-        Command::new("taskkill").args(["/F", "/PID", &pid]).output()?
+        command("taskkill").args(["/F", "/PID", &pid]).output()?
     } else {
-        Command::new("kill").arg(&pid).output()?
+        command("kill").arg(&pid).output()?
     };
     if !output.status.success() {
         bail!("无法结束进程 {pid}");

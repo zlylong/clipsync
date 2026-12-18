@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<meta name="viewport" content="width=device-width">
+<title>ClipSync</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --page: #f3f4f6; --card: #ffffff; --line: #e1e4e8; --field: #ffffff; --field-line: #8b949e;
+    --text: #1b1f24; --muted: #59636e; --accent: #1f6feb; --accent-text: #ffffff; --danger: #c4312b;
+    --hover: #0000000a; --off: #8b949e;
+    --blue: #1f6feb; --gray: #7a8694; --orange: #d96b0b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --page: #1a1c1f; --card: #25282c; --line: #363a40; --field: #1d1f22; --field-line: #6e7681;
+      --text: #eceef1; --muted: #a0a8b2; --accent: #4a90f5; --accent-text: #0b1523; --danger: #ff8078;
+      --hover: #ffffff0f; --off: #6e7681;
+    }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0; padding: 20px; background: var(--page); color: var(--text);
+    font: 14px/1.5 "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+    cursor: default; user-select: none;
+  }
+  h1 { font-size: 20px; line-height: 1.3; font-weight: 600; margin: 0; }
+  h2 { font-size: 14px; font-weight: 600; margin: 20px 0 8px; }
+  p { margin: 0; }
+  .muted { color: var(--muted); }
+  .small { font-size: 12px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
+
+  button, input { font: inherit; color: inherit; }
+  button {
+    min-height: 32px; padding: 4px 14px; border-radius: 5px; border: 1px solid var(--line);
+    background: var(--card); white-space: nowrap;
+  }
+  button:hover { background-image: linear-gradient(var(--hover), var(--hover)); }
+  button.primary { background-color: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+  button.link { border: 0; background-color: transparent; color: var(--muted); padding: 4px 8px; margin: 0 -8px; }
+  button.danger { color: var(--danger); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  input[type=text] {
+    width: 100%; height: 32px; padding: 0 10px; border-radius: 5px;
+    border: 1px solid var(--field-line); background: var(--field); user-select: text;
+  }
+
+  .status { display: flex; align-items: center; gap: 14px; }
+  .status > div { flex: 1; min-width: 0; }
+  .status svg { width: 44px; height: 44px; flex: none; }
+  .status .tile { fill: var(--gray); }
+  .status[data-state=connected] .tile { fill: var(--blue); }
+  .status[data-state=waiting] .tile, .status[data-state=error] .tile { fill: var(--orange); }
+  .status g { display: none; }
+  .status:is([data-state=connected], [data-state=connecting], [data-state=unpaired]) .clip,
+  .status[data-state=paused] .pause,
+  .status:is([data-state=waiting], [data-state=error]) .alert { display: inline; }
+  #server { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #detail { margin-top: 12px; padding: 10px 12px; overflow-wrap: anywhere; user-select: text; }
+  #last { margin-top: 12px; }
+
+  .row { display: flex; align-items: center; gap: 16px; min-height: 48px; padding: 8px 14px; }
+  .row + .row { border-top: 1px solid var(--line); }
+  .row > span { flex: 1; min-width: 0; }
+  .row input[type=text] { width: 190px; }
+  input[type=checkbox] {
+    appearance: none; flex: none; width: 40px; height: 20px; margin: 0; border-radius: 10px;
+    border: 1px solid var(--off); background: transparent; position: relative; transition: background .12s;
+  }
+  input[type=checkbox]::after {
+    content: ""; position: absolute; left: 3px; top: 3px; width: 12px; height: 12px; border-radius: 50%;
+    background: var(--off); transition: transform .12s;
+  }
+  input[type=checkbox]:checked { background: var(--accent); border-color: var(--accent); }
+  input[type=checkbox]:checked::after { transform: translateX(20px); background: var(--accent-text); }
+
+  .setup { padding: 16px; margin-top: 12px; }
+  .setup p { margin: 2px 0 12px; }
+  .setup h2 { margin: 0; }
+  .inline { display: flex; gap: 8px; }
+  footer { display: flex; justify-content: space-between; align-items: center; margin-top: 16px; }
+
+  #notice {
+    position: fixed; inset: auto 20px 16px; width: auto; margin: 0; border: 0; padding: 10px 14px; border-radius: 6px;
+    background: var(--text); color: var(--page); overflow-wrap: anywhere;
+  }
+  dialog {
+    width: min(360px, calc(100vw - 40px)); padding: 20px; border: 1px solid var(--line); border-radius: 10px;
+    background: var(--card); color: inherit;
+  }
+  dialog::backdrop { background: #0008; }
+  dialog h1 { font-size: 16px; margin-bottom: 6px; }
+  #qr { display: block; width: 232px; height: 232px; margin: 16px auto; background: #fff; border-radius: 6px; }
+  .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+  <div class="status" id="status" data-state="connecting">
+    <svg viewBox="0 0 100 100" aria-hidden="true">
+      <rect class="tile" x="2" y="2" width="96" height="96" rx="22"/>
+      <g class="clip" fill="#fff">
+        <path d="M33 21h-1a8 8 0 0 0-8 8v47a8 8 0 0 0 8 8h36a8 8 0 0 0 8-8V29a8 8 0 0 0-8-8h-1v5a9 9 0 0 1-9 9H42a9 9 0 0 1-9-9Z"/>
+        <rect x="39" y="14" width="22" height="15" rx="5"/>
+        <path class="tile" d="M35 45h30v8H35zM35 62h21v8H35z"/>
+      </g>
+      <g class="pause" fill="#fff"><rect x="29" y="25" width="14" height="50" rx="4"/><rect x="57" y="25" width="14" height="50" rx="4"/></g>
+      <g class="alert" fill="#fff"><rect x="43" y="20" width="14" height="39" rx="6"/><circle cx="50" cy="74" r="7"/></g>
+    </svg>
+    <div>
+      <h1 id="title" role="status"></h1>
+      <p id="server" class="muted"></p>
+    </div>
+    <button id="pause" hidden></button>
+  </div>
+
+  <main id="paired" hidden>
+    <div id="detail" class="card small" hidden></div>
+    <p id="last" class="muted small"></p>
+
+    <h2>同步</h2>
+    <div class="card">
+      <label class="row"><span>发送本机复制的内容</span><input type="checkbox" data-name="send"></label>
+      <label class="row"><span>接收其他设备的内容</span><input type="checkbox" data-name="receive"></label>
+    </div>
+
+    <h2>本机</h2>
+    <div class="card">
+      <label class="row"><span>登录时自动启动</span><input type="checkbox" data-name="autostart"></label>
+      <label class="row"><span>设备名称</span><input type="text" id="device" maxlength="40" spellcheck="false"></label>
+    </div>
+
+    <h2>其他设备</h2>
+    <div class="card">
+      <div class="row"><span>用手机扫码，或把链接发给另一台电脑</span><button id="share">添加设备</button></div>
+      <div class="row"><span>不再与现有设备同步</span><button id="unpair" class="danger">解除配对</button></div>
+    </div>
+  </main>
+
+  <main id="unpaired" hidden>
+    <form class="card setup" id="join">
+      <h2>加入已有设备</h2>
+      <p class="muted small">在已配对的设备上点“添加设备”，把配对链接粘贴到这里。</p>
+      <div class="inline">
+        <input type="text" id="link" aria-label="配对链接" placeholder="clipsync://pair?…" spellcheck="false" autocomplete="off">
+        <button class="primary">配对</button>
+      </div>
+    </form>
+    <form class="card setup" id="create">
+      <h2>这是第一台设备</h2>
+      <p class="muted small">填写你部署的 Worker 地址，将生成新的加密密钥。</p>
+      <div class="inline">
+        <input type="text" id="address" aria-label="Worker 地址" placeholder="https://clipsync-relay.…" spellcheck="false" autocomplete="off">
+        <button class="primary">创建</button>
+      </div>
+    </form>
+  </main>
+
+  <footer>
+    <span id="version" class="muted small"></span>
+    <button class="link small" id="log">打开日志</button>
+  </footer>
+
+  <!-- popover 位于最顶层，弹窗打开时也能看到 -->
+  <div id="notice" role="alert" popover="manual"></div>
+
+  <dialog id="share-dialog" aria-labelledby="share-title">
+    <h1 id="share-title">添加设备</h1>
+    <p class="muted small">用手机相机扫码，或在另一台电脑上粘贴链接。链接包含密钥，等同于密码，不要截图外传。</p>
+    <svg id="qr" role="img" aria-label="配对二维码"><path fill="#000"/></svg>
+    <div class="actions"><button id="copy">复制链接</button><button class="primary" data-close>完成</button></div>
+  </dialog>
+
+  <dialog id="unpair-dialog" aria-labelledby="unpair-title">
+    <h1 id="unpair-title">解除配对？</h1>
+    <p class="muted">本机保存的密钥会被删除。如果没有其他已配对的设备，这个密钥将无法找回。</p>
+    <div class="actions"><button data-close>取消</button><button class="danger" id="unpair-confirm">解除配对</button></div>
+  </dialog>
+
+<script>
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const send = (message) => window.ipc?.postMessage(JSON.stringify(message));
+  const TITLES = {
+    unpaired: "尚未配对", paused: "已暂停", connecting: "正在连接…",
+    connected: "已连接", waiting: "连接已断开", error: "无法同步",
+  };
+  let state = null;
+  let noticeTimer = 0;
+
+  const size = (bytes) =>
+    bytes < 1024 ? `${bytes} 字节` : bytes < 1048576 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / 1048576).toFixed(1)} MB`;
+
+  function ago(time) {
+    const minutes = Math.floor((Date.now() - time) / 60000);
+    if (minutes < 1) return "刚刚";
+    if (minutes < 60) return `${minutes} 分钟前`;
+    return minutes < 1440 ? `${Math.floor(minutes / 60)} 小时前` : `${Math.floor(minutes / 1440)} 天前`;
+  }
+
+  function renderLast() {
+    const last = state?.last;
+    $("last").textContent = !last ? "启动后还没有同步过内容"
+      : last.device === null ? `${ago(last.at)}发送了 ${size(last.bytes)}`
+      : `${ago(last.at)}收到 ${size(last.bytes)}，来自 ${last.device}`;
+  }
+
+  /* 以下三个函数由程序调用。 */
+  function render(next) {
+    state = next;
+    const paired = next.state !== "unpaired";
+    $("status").dataset.state = next.state;
+    $("title").textContent = TITLES[next.state];
+    $("server").textContent = paired ? next.server.replace(/^https:\/\//, "") : "配对后即可在设备间同步剪贴板";
+    $("paired").hidden = !paired;
+    $("unpaired").hidden = paired;
+    $("pause").hidden = !paired;
+    if (paired) $("link").value = "";
+    $("pause").textContent = next.state === "paused" ? "继续" : next.state === "error" ? "重试" : "暂停";
+    $("detail").hidden = !next.detail;
+    $("detail").textContent = next.detail ?? "";
+    for (const box of document.querySelectorAll("[data-name]")) box.checked = next[box.dataset.name];
+    if (document.activeElement !== $("device")) $("device").value = next.device;
+    $("version").textContent = `ClipSync ${next.version}`;
+    renderLast();
+  }
+
+  function notice(text) {
+    $("notice").textContent = text;
+    $("notice").hidePopover();
+    $("notice").showPopover();
+    clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => $("notice").hidePopover(), 5000);
+  }
+
+  /** modules 是逐行排列的 0/1 字符串。 */
+  function share(width, modules) {
+    let path = "";
+    for (let i = 0; i < modules.length; i++) {
+      if (modules[i] === "1") path += `M${i % width} ${Math.floor(i / width)}h1v1h-1z`;
+    }
+    $("qr").setAttribute("viewBox", `-4 -4 ${width + 8} ${width + 8}`);
+    $("qr").setAttribute("shape-rendering", "crispEdges");
+    $("qr").firstElementChild.setAttribute("d", path);
+    if (!$("share-dialog").open) $("share-dialog").showModal();
+  }
+
+  for (const box of document.querySelectorAll("[data-name]")) {
+    box.addEventListener("change", () => send({ cmd: "set", name: box.dataset.name, value: box.checked }));
+  }
+  $("pause").addEventListener("click", () =>
+    send(state.state === "error" ? { cmd: "retry" } : { cmd: "set", name: "paused", value: state.state !== "paused" }));
+  $("device").addEventListener("change", () => send({ cmd: "device", value: $("device").value }));
+  $("device").addEventListener("keydown", (event) => { if (event.key === "Enter") $("device").blur(); });
+  $("share").addEventListener("click", () => send({ cmd: "share" }));
+  $("copy").addEventListener("click", () => send({ cmd: "copyLink" }));
+  $("log").addEventListener("click", () => send({ cmd: "openLog" }));
+  $("unpair").addEventListener("click", () => $("unpair-dialog").showModal());
+  $("unpair-confirm").addEventListener("click", () => { $("unpair-dialog").close(); send({ cmd: "unpair" }); });
+  $("join").addEventListener("submit", (event) => {
+    event.preventDefault();
+    send({ cmd: "pair", link: $("link").value });
+  });
+  $("create").addEventListener("submit", (event) => {
+    event.preventDefault();
+    send({ cmd: "create", server: $("address").value });
+  });
+  for (const button of document.querySelectorAll("[data-close]")) {
+    button.addEventListener("click", () => button.closest("dialog").close());
+  }
+  // 只有文本框需要右键菜单（粘贴），其他位置的浏览器菜单没有意义。
+  document.addEventListener("contextmenu", (event) => {
+    if (!event.target.matches("input[type=text]")) event.preventDefault();
+  });
+  // 关闭后清除二维码，不让密钥留在页面里。
+  $("share-dialog").addEventListener("close", () => $("qr").firstElementChild.removeAttribute("d"));
+  setInterval(renderLast, 30000);
+  send({ cmd: "ready" });
+</script>
+</body>
+</html>

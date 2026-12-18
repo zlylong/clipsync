@@ -46,7 +46,7 @@ fn execute() -> Result<()> {
         ["run"] => {
             let config = Config::load()?;
             let _guard = instance::acquire(false)?;
-            sync::run(&config)
+            sync::run(&config, &Default::default(), &|_| {})
         }
         ["run", "--background"] => clipsync_core::run_background(),
         ["install"] => {

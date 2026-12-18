@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -27,21 +28,38 @@ const MAX_CLIPBOARD_FAILURES: u32 = 25;
 
 type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 
+/// 供图形界面显示的进展。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    Connecting,
+    Connected,
+    /// 连接失败或断开，正在等待重试。
+    Waiting { reason: String },
+    Sent { bytes: usize },
+    Received { bytes: usize, device: String },
+}
+
 struct Pending {
     id: String,
     frame: String,
 }
 
 enum End {
+    /// 调用方要求停止。
+    Stopped,
     /// 网络断开，稍后重连。
     Disconnected(String),
     /// 无法继续运行。
     Fatal(anyhow::Error),
 }
 
-struct Engine {
+struct Engine<'a> {
     keys: Keys,
     device: String,
+    send: bool,
+    receive: bool,
+    stop: &'a AtomicBool,
+    notify: &'a dyn Fn(Event),
     clipboard: SystemClipboard,
     clipboard_failures: u32,
     /// 最近一次已知的剪贴板文本，用来识别变化并避免把收到的内容再发回去。
@@ -52,31 +70,40 @@ struct Engine {
     pending: Option<Pending>,
 }
 
-/// 持续运行，只在无法恢复时返回错误。
-pub fn run(config: &Config) -> Result<()> {
+/// 持续运行，直到 `stop` 变为真；只在无法恢复时返回错误。
+pub fn run(config: &Config, stop: &AtomicBool, notify: &dyn Fn(Event)) -> Result<()> {
     // 若已安装过则返回 Err，可以忽略。
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let mut engine = Engine::new(config)?;
+    let mut engine = Engine::new(config, stop, notify)?;
     let mut backoff = Duration::from_secs(1);
-    loop {
-        match connect(&config.server, &engine.keys.auth) {
+    while !engine.stopped() {
+        notify(Event::Connecting);
+        let reason = match connect(&config.server, &engine.keys.auth) {
             Ok(mut socket) => {
-                log("已连接");
                 let started = Instant::now();
-                match engine.session(&mut socket) {
-                    End::Fatal(error) => return Err(error),
-                    End::Disconnected(reason) => log(format!("连接断开：{reason}")),
-                }
+                let end = engine.session(&mut socket);
                 if started.elapsed() > DEAD_AFTER {
                     backoff = Duration::from_secs(1);
                 }
+                match end {
+                    End::Stopped => {
+                        // 尽力通知中转；对端没收到也无妨。
+                        let _ = socket.close(None);
+                        break;
+                    }
+                    End::Fatal(error) => return Err(error),
+                    End::Disconnected(reason) => format!("连接断开：{reason}"),
+                }
             }
-            Err(error) => log(format!("连接失败：{error:#}")),
-        }
+            Err(error) => format!("连接失败：{error:#}"),
+        };
+        log(&reason);
+        notify(Event::Waiting { reason });
         engine.wait(backoff)?;
         backoff = (backoff * 2).min(MAX_BACKOFF);
     }
+    Ok(())
 }
 
 fn connect(server: &str, auth: &str) -> Result<Socket> {
@@ -119,8 +146,8 @@ fn connect_tcp(host: &str, port: u16) -> Result<TcpStream> {
     }
 }
 
-impl Engine {
-    fn new(config: &Config) -> Result<Self> {
+impl<'a> Engine<'a> {
+    fn new(config: &Config, stop: &'a AtomicBool, notify: &'a dyn Fn(Event)) -> Result<Self> {
         let keys = Keys::derive(&decode_key(&config.key)?);
         let mut clipboard = SystemClipboard::new().context("无法访问剪贴板")?;
         // 启动时已有的内容不主动发送；剪贴板为空时允许补收任意时间的最新内容。
@@ -131,6 +158,10 @@ impl Engine {
         Ok(Self {
             keys,
             device: config.device.clone(),
+            send: config.send,
+            receive: config.receive,
+            stop,
+            notify,
             clipboard,
             clipboard_failures: 0,
             last_text,
@@ -140,11 +171,23 @@ impl Engine {
         })
     }
 
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
     fn session(&mut self, socket: &mut Socket) -> End {
+        if self.stopped() {
+            return End::Stopped;
+        }
+        log("已连接");
+        (self.notify)(Event::Connected);
         let mut sent = String::new();
         let mut last_received = Instant::now();
         let mut last_ping = Instant::now();
         loop {
+            if self.stopped() {
+                return End::Stopped;
+            }
             if let Err(error) = self.poll_clipboard() {
                 return End::Fatal(error);
             }
@@ -186,7 +229,7 @@ impl Engine {
     /// 断线等待期间仍然留意剪贴板，重连后补发最新内容。
     fn wait(&mut self, duration: Duration) -> Result<()> {
         let until = Instant::now() + duration;
-        while Instant::now() < until {
+        while Instant::now() < until && !self.stopped() {
             self.poll_clipboard()?;
             std::thread::sleep(TICK);
         }
@@ -216,13 +259,17 @@ impl Engine {
         }
 
         let clip = Clip { ts: now_ms(), dev: self.device.clone(), text };
-        match self.keys.seal(&clip) {
-            Ok((id, frame)) => {
-                log(format!("发送 {} 字节", clip.text.len()));
-                self.remember(id.clone());
-                self.pending = Some(Pending { id, frame });
+        if self.send {
+            match self.keys.seal(&clip) {
+                Ok((id, frame)) => {
+                    let bytes = clip.text.len();
+                    log(format!("发送 {bytes} 字节"));
+                    (self.notify)(Event::Sent { bytes });
+                    self.remember(id.clone());
+                    self.pending = Some(Pending { id, frame });
+                }
+                Err(error) => log(format!("未发送：{error:#}")),
             }
-            Err(error) => log(format!("未发送：{error:#}")),
         }
         self.last_change = clip.ts;
         self.last_text = Some(clip.text);
@@ -251,6 +298,9 @@ impl Engine {
     }
 
     fn apply(&mut self, clip: Clip, replay: bool) {
+        if !self.receive {
+            return;
+        }
         // 补收的内容若早于本机最后一次复制，就不覆盖。
         if replay && clip.ts <= self.last_change {
             return;
@@ -260,7 +310,9 @@ impl Engine {
         }
         match self.clipboard.write(&clip.text) {
             Ok(()) => {
-                log(format!("收到 {} 字节，来自 {}", clip.text.len(), clip.dev));
+                let bytes = clip.text.len();
+                log(format!("收到 {bytes} 字节，来自 {}", clip.dev));
+                (self.notify)(Event::Received { bytes, device: clip.dev });
                 self.last_change = clip.ts;
                 self.last_text = Some(clip.text);
                 // 更新的内容已到，旧的待发内容不必再发。

@@ -8,11 +8,31 @@ use anyhow::{Context, Result};
 #[cfg(windows)]
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
+/// 创建子进程；在 Windows 上不会闪出控制台窗口。
+pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+/// 注册登录时自动启动。
+pub fn enable() -> Result<()> {
+    register(&background_program()?)
+}
+
 /// 注册自动启动并立即在后台运行，返回所启动的程序路径。
 pub fn install() -> Result<PathBuf> {
+    enable()?;
     let program = background_program()?;
-    register(&program)?;
-    let mut command = Command::new(&program);
+    let mut command = command(&program);
+    #[cfg(windows)]
+    command.arg("--tray");
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -39,8 +59,8 @@ fn background_program() -> Result<PathBuf> {
 
 #[cfg(windows)]
 fn register(program: &Path) -> Result<()> {
-    let value = format!("\"{}\"", program.display());
-    let output = Command::new("reg")
+    let value = format!("\"{}\" --tray", program.display());
+    let output = command("reg")
         .args(["add", RUN_KEY, "/v", "ClipSync", "/t", "REG_SZ", "/d", &value, "/f"])
         .output()?;
     if !output.status.success() {
@@ -50,9 +70,17 @@ fn register(program: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
+pub fn is_enabled() -> bool {
+    command("reg")
+        .args(["query", RUN_KEY, "/v", "ClipSync"])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+#[cfg(windows)]
 pub fn uninstall() -> Result<()> {
     // 键值不存在时 reg 也会报错，可以忽略。
-    Command::new("reg").args(["delete", RUN_KEY, "/v", "ClipSync", "/f"]).output()?;
+    command("reg").args(["delete", RUN_KEY, "/v", "ClipSync", "/f"]).output()?;
     Ok(())
 }
 
