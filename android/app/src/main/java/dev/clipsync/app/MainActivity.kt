@@ -64,6 +64,11 @@ class MainActivity : Activity() {
         super.onPause()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        SyncState.foreground = hasFocus
+    }
+
     private fun render() {
         val pairing = prefs.pairing
         val status = when {
@@ -77,8 +82,13 @@ class MainActivity : Activity() {
         enabled.isChecked = pairing != null && prefs.enabled
         findViewById<View>(R.id.battery).visibility = if (hasBatteryExemption()) View.GONE else View.VISIBLE
         findViewById<TextView>(R.id.folder_path).text = folderName()
-        findViewById<TextView>(R.id.auto)
-            .setText(if (LogcatWatcher.isAllowed(this)) R.string.auto_on else R.string.auto_off)
+        findViewById<TextView>(R.id.auto).setText(
+            when {
+                !LogcatWatcher.isAllowed(this) -> R.string.auto_off
+                SyncState.autoSend -> R.string.auto_on
+                else -> R.string.auto_waiting
+            }
+        )
     }
 
     private fun setEnabled(on: Boolean) {

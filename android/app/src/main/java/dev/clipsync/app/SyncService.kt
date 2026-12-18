@@ -45,6 +45,21 @@ object SyncState {
             field = value
             listener?.invoke()
         }
+
+    /** 自动发送是否真正生效，见 [LogcatWatcher]。 */
+    var autoSend = false
+        set(value) {
+            field = value
+            listener?.invoke()
+        }
+
+    /** 主界面是否拥有焦点；变为真时通知同步服务。 */
+    var foreground = false
+        set(value) {
+            field = value
+            if (value) onForeground?.invoke()
+        }
+    var onForeground: (() -> Unit)? = null
 }
 
 /** 保持与中转的连接。除网络回调和文件传输外，所有逻辑都在主线程执行，因此无需加锁。 */
@@ -129,8 +144,13 @@ class SyncService : Service() {
         clipboard.addPrimaryClipChangedListener(clipListener)
         connectivity.registerDefaultNetworkCallback(networkCallback)
         registerReceiver(screenReceiver, IntentFilter(Intent.ACTION_SCREEN_ON))
-        watcher = LogcatWatcher(this) { main.post { launchAutoSend() } }
-        watcher.start()
+        watcher = LogcatWatcher(
+            this,
+            onActiveChanged = { active -> main.post { setAutoSend(active) } },
+            onClipboardChanged = { main.post { launchAutoSend() } },
+        )
+        watcher.start(SyncState.foreground)
+        SyncState.onForeground = watcher::retry
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -158,7 +178,9 @@ class SyncService : Service() {
     }
 
     override fun onDestroy() {
+        SyncState.onForeground = null
         watcher.stop()
+        SyncState.autoSend = false
         unregisterReceiver(screenReceiver)
         connectivity.unregisterNetworkCallback(networkCallback)
         clipboard.removePrimaryClipChangedListener(clipListener)
@@ -432,16 +454,23 @@ class SyncService : Service() {
         getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(status))
     }
 
+    private fun setAutoSend(active: Boolean) {
+        SyncState.autoSend = active
+        setStatus(SyncState.status)
+    }
+
     private fun notification(status: Int): Notification {
         val open = activityIntent(0, Intent(this, MainActivity::class.java))
         val send = activityIntent(
             1,
             Intent(this, SendActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         )
+        val autoSendPaused = LogcatWatcher.isAllowed(this) && !SyncState.autoSend
         val icon = android.graphics.drawable.Icon.createWithResource(this, R.drawable.ic_sync)
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_sync)
             .setContentTitle(getString(status))
+            .setContentText(if (autoSendPaused) getString(R.string.auto_paused) else null)
             .setContentIntent(open)
             .setOngoing(true)
             .addAction(Notification.Action.Builder(icon, getString(R.string.tile_label), send).build())

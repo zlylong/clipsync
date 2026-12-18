@@ -2,8 +2,10 @@ package dev.clipsync.app
 
 import java.security.GeneralSecurityException
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** 向量与 client/src/protocol.rs 中的测试完全相同。 */
@@ -59,6 +61,19 @@ class ProtocolTest {
         assertEquals("a_b_.txt", Storage.safeName("a:b?.txt"))
         assertEquals("file", Storage.safeName(".."))
         assertEquals("长".repeat(60) + ".txt", Storage.safeName("长".repeat(200) + ".txt"))
+    }
+
+    @Test
+    fun recognizesClipboardLogs() {
+        val app = "dev.clipsync.app"
+        val change = "         1797636159.331  3527  5533 E ClipboardService: Denying clipboard access to $app, " +
+            "application is not in focus nor is it a system service for user 0"
+        assertEquals(1_797_636_159_331, LogcatWatcher.logTime(change))
+        assertNull(LogcatWatcher.logTime("--------- beginning of system"))
+        assertTrue(LogcatWatcher.isClipboardChange(change, app))
+        assertFalse(LogcatWatcher.isClipboardChange(change.replace(app, "$app.other"), app))
+        val start = "1797636363.918  3527  4367 I ActivityTaskManager: START u0 {cmp=$app/.SendActivity} from $app, x"
+        assertFalse(LogcatWatcher.isClipboardChange(start, app))
     }
 
     @Test

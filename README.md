@@ -52,7 +52,7 @@ Android (Kotlin)┘
 | `clipsync-windows-arm64` | ARM 版 Windows 11 |
 | `clipsync-android` | Android APK |
 
-推送 `v1.0.0` 这样的标签，会自动创建包含以上文件的 GitHub Release。
+推送 `v1.0.1` 这样的标签，会自动创建包含以上文件的 GitHub Release。
 
 也可以自行编译客户端：`cd client && cargo build --release`，需要 Rust 1.92 以上。
 
@@ -82,7 +82,7 @@ Windows 11 默认把新图标收进 `^` 菜单，把它拖到任务栏上即可�
 Debian、Ubuntu 及其衍生版可以安装 deb 包（在下载目录中执行，ARM 设备把 `amd64` 换成 `arm64`）：
 
 ```
-sudo apt install ./clipsync_1.0.0_amd64.deb
+sudo apt install ./clipsync_1.0.1_amd64.deb
 ```
 
 其他发行版解压 `tar.gz`，把 `clipsync` 放到 `PATH` 中的固定目录。
@@ -152,7 +152,17 @@ adb shell appops set dev.clipsync.app SYSTEM_ALERT_WINDOW allow
 adb shell am force-stop dev.clipsync.app
 ```
 
-然后重新打开应用。它的原理是：通过系统日志得知剪贴板有变化，再短暂打开一个透明界面来读取。因此复制时当前应用会瞬间失去焦点，键盘可能收起。Android 13 以上还会询问是否允许访问设备日志。`READ_LOGS` 权限能看到所有应用的日志，不需要这项功能就不要授予。
+然后重新打开应用，在系统询问时允许访问设备日志，直到应用底部显示“自动发送：已生效”。
+
+Android 13 以上，每次重启手机或应用后都要重新允许一次，这是系统的限制。未生效时，ClipSync 的常驻通知会提示“自动发送未生效”，点按通知并选择允许即可。如果没有询问，请过一分钟再试。
+
+小米手机（HyperOS、MIUI）还需要：
+
+- 执行第一条命令前，在开发者选项中打开“USB 调试（安全设置）”，否则授权会被拒绝。用完后建议关闭。
+- 在 ClipSync 的应用设置中允许“后台弹出界面”，否则系统可能阻止自动读取剪贴板。
+- 在同一处打开“自启动”，否则应用被系统结束或手机重启后不会自动恢复同步。
+
+它的原理是：通过系统日志得知剪贴板有变化，再短暂打开一个透明界面来读取。因此复制时当前应用会瞬间失去焦点，键盘可能收起，约半秒内的按键也可能没有反应。`READ_LOGS` 权限能看到所有应用的日志，不需要这项功能就不要授予。
 
 ## Linux 的限制
 
