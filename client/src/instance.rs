@@ -58,7 +58,7 @@ fn wait_for_lock() -> Result<Option<Guard>> {
     Ok(None)
 }
 
-fn try_acquire() -> Result<Option<Guard>> {
+pub fn try_acquire() -> Result<Option<Guard>> {
     let dir = config_dir()?;
     fs::create_dir_all(&dir)?;
     let lock = File::options()

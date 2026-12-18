@@ -42,9 +42,10 @@ jobs:
       matrix:
         include:
           # 用较旧的 Ubuntu 构建，以兼容更多发行版的 glibc。
-          - { name: linux-x64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, native: true }
-          - { name: linux-arm64, os: ubuntu-22.04, target: aarch64-unknown-linux-gnu, native: false }
+          - { name: linux-x64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, native: true, deb: amd64 }
+          - { name: linux-arm64, os: ubuntu-22.04, target: aarch64-unknown-linux-gnu, native: false, deb: arm64 }
           - { name: windows-x64, os: windows-latest, target: x86_64-pc-windows-msvc, native: true }
+          - { name: windows-arm64, os: windows-latest, target: aarch64-pc-windows-msvc, native: false }
     defaults:
       run:
         shell: bash
@@ -73,6 +74,7 @@ jobs:
             7z a ../dist/clipsync-${{ matrix.name }}.zip ./$out/clipsync.exe ./$out/clipsyncw.exe
           else
             tar -czf ../dist/clipsync-${{ matrix.name }}.tar.gz -C $out clipsync
+            bash ../scripts/build-deb.sh $out/clipsync ${{ matrix.deb }} ../dist
           fi
       - uses: actions/upload-artifact@v4
         with:
@@ -93,11 +95,14 @@ jobs:
         with:
           name: clipsync-linux-x64
           path: dist
-      - run: sudo apt-get update && sudo apt-get install -y xvfb xclip
+      - run: sudo apt-get update && sudo apt-get install -y xvfb xclip imagemagick
       - run: npm install --no-fund --no-audit
         working-directory: worker
-      - run: tar -xzf dist/clipsync-linux-x64.tar.gz -C dist
-      - run: bash scripts/e2e.sh "$PWD/dist/clipsync"
+      - name: Install the deb package
+        run: |
+          dpkg-deb --info dist/*.deb
+          sudo apt-get install -y --no-install-recommends ./dist/*.deb
+      - run: bash scripts/e2e.sh /usr/bin/clipsync
 
   android:
     name: Android

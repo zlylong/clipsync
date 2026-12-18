@@ -4,7 +4,8 @@ use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use tungstenite::client::IntoClientRequest;
@@ -12,10 +13,11 @@ use tungstenite::http::HeaderValue;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
-use crate::clipboard::{Read, SystemClipboard};
+use crate::clipboard::{Image, Read, SystemClipboard};
 use crate::config::Config;
+use crate::files::{self, Incoming, Outcome};
 use crate::log::log;
-use crate::protocol::{decode_key, Clip, Frame, Keys};
+use crate::protocol::{decode_key, now_ms, Clip, Frame, Keys, Meta};
 
 const TICK: Duration = Duration::from_millis(400);
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(15);
@@ -35,8 +37,9 @@ pub enum Event {
     Connected,
     /// 连接失败或断开，正在等待重试。
     Waiting { reason: String },
-    Sent { bytes: usize },
-    Received { bytes: usize, device: String },
+    Sent { bytes: usize, image: bool },
+    Received { bytes: usize, image: bool, device: String },
+    File(files::Event),
 }
 
 struct Pending {
@@ -56,15 +59,23 @@ enum End {
 struct Engine<'a> {
     keys: Keys,
     device: String,
+    id: String,
     send: bool,
     receive: bool,
+    images: bool,
     stop: &'a AtomicBool,
     notify: &'a dyn Fn(Event),
     clipboard: SystemClipboard,
     clipboard_failures: u32,
     /// 最近一次已知的剪贴板文本，用来识别变化并避免把收到的内容再发回去。
     last_text: Option<String>,
+    /// 同上，用于图片。
+    last_image: Option<u64>,
     last_change: u64,
+    /// 交给接收线程和图片发送线程的工作，以及它们交还的结果。
+    downloads: Sender<Incoming>,
+    uploads: Sender<Image>,
+    outcomes: Receiver<Outcome>,
     seen: VecDeque<String>,
     /// 尚未得到中转确认的内容；断线重连后会重发。
     pending: Option<Pending>,
@@ -75,35 +86,50 @@ pub fn run(config: &Config, stop: &AtomicBool, notify: &dyn Fn(Event)) -> Result
     // 若已安装过则返回 Err，可以忽略。
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let mut engine = Engine::new(config, stop, notify)?;
-    let mut backoff = Duration::from_secs(1);
-    while !engine.stopped() {
-        notify(Event::Connecting);
-        let reason = match connect(&config.server, &engine.keys.auth) {
-            Ok(mut socket) => {
-                let started = Instant::now();
-                let end = engine.session(&mut socket);
-                if started.elapsed() > DEAD_AFTER {
-                    backoff = Duration::from_secs(1);
-                }
-                match end {
-                    End::Stopped => {
-                        // 尽力通知中转；对端没收到也无妨。
-                        let _ = socket.close(None);
-                        break;
+    let (downloads, incoming) = mpsc::channel();
+    let (uploads, images) = mpsc::channel();
+    let (results, outcomes) = mpsc::channel();
+    let engine = Engine::new(config, stop, notify, downloads, uploads, outcomes)?;
+    std::thread::scope(|scope| {
+        let image_results = results.clone();
+        scope.spawn(move || files::receive_all(config, incoming, results, stop));
+        scope.spawn(move || files::send_images(config, images, image_results));
+        // engine 在此结束时释放，通道随之关闭，两个线程便会退出。
+        engine.run(&config.server)
+    })
+}
+
+impl Engine<'_> {
+    fn run(mut self, server: &str) -> Result<()> {
+        let mut backoff = Duration::from_secs(1);
+        while !self.stopped() {
+            (self.notify)(Event::Connecting);
+            let reason = match connect(server, &self.keys.auth) {
+                Ok(mut socket) => {
+                    let started = Instant::now();
+                    let end = self.session(&mut socket);
+                    if started.elapsed() > DEAD_AFTER {
+                        backoff = Duration::from_secs(1);
                     }
-                    End::Fatal(error) => return Err(error),
-                    End::Disconnected(reason) => format!("连接断开：{reason}"),
+                    match end {
+                        End::Stopped => {
+                            // 尽力通知中转；对端没收到也无妨。
+                            let _ = socket.close(None);
+                            break;
+                        }
+                        End::Fatal(error) => return Err(error),
+                        End::Disconnected(reason) => format!("连接断开：{reason}"),
+                    }
                 }
-            }
-            Err(error) => format!("连接失败：{error:#}"),
-        };
-        log(&reason);
-        notify(Event::Waiting { reason });
-        engine.wait(backoff)?;
-        backoff = (backoff * 2).min(MAX_BACKOFF);
+                Err(error) => format!("连接失败：{error:#}"),
+            };
+            log(&reason);
+            (self.notify)(Event::Waiting { reason });
+            self.wait(backoff)?;
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn connect(server: &str, auth: &str) -> Result<Socket> {
@@ -147,25 +173,39 @@ fn connect_tcp(host: &str, port: u16) -> Result<TcpStream> {
 }
 
 impl<'a> Engine<'a> {
-    fn new(config: &Config, stop: &'a AtomicBool, notify: &'a dyn Fn(Event)) -> Result<Self> {
+    fn new(
+        config: &Config,
+        stop: &'a AtomicBool,
+        notify: &'a dyn Fn(Event),
+        downloads: Sender<Incoming>,
+        uploads: Sender<Image>,
+        outcomes: Receiver<Outcome>,
+    ) -> Result<Self> {
         let keys = Keys::derive(&decode_key(&config.key)?);
         let mut clipboard = SystemClipboard::new().context("无法访问剪贴板")?;
         // 启动时已有的内容不主动发送；剪贴板为空时允许补收任意时间的最新内容。
-        let (last_text, last_change) = match clipboard.read() {
-            Ok(Read::Text(text)) => (Some(text), now_ms()),
-            _ => (None, 0),
+        let (last_text, last_image, last_change) = match clipboard.read(config.images) {
+            Ok(Read::Text(text)) => (Some(text), None, now_ms()),
+            Ok(Read::Image(image)) => (None, Some(image.fingerprint()), now_ms()),
+            _ => (None, None, 0),
         };
         Ok(Self {
             keys,
             device: config.device.clone(),
+            id: config.id.clone(),
             send: config.send,
             receive: config.receive,
+            images: config.images,
             stop,
             notify,
             clipboard,
             clipboard_failures: 0,
             last_text,
+            last_image,
             last_change,
+            downloads,
+            uploads,
+            outcomes,
             seen: VecDeque::new(),
             pending: None,
         })
@@ -188,6 +228,7 @@ impl<'a> Engine<'a> {
             if self.stopped() {
                 return End::Stopped;
             }
+            self.collect_outcomes();
             if let Err(error) = self.poll_clipboard() {
                 return End::Fatal(error);
             }
@@ -230,6 +271,7 @@ impl<'a> Engine<'a> {
     fn wait(&mut self, duration: Duration) -> Result<()> {
         let until = Instant::now() + duration;
         while Instant::now() < until && !self.stopped() {
+            self.collect_outcomes();
             self.poll_clipboard()?;
             std::thread::sleep(TICK);
         }
@@ -237,12 +279,16 @@ impl<'a> Engine<'a> {
     }
 
     fn poll_clipboard(&mut self) -> Result<()> {
-        let text = match self.clipboard.read() {
+        let text = match self.clipboard.read(self.images) {
             Ok(read) => {
                 self.clipboard_failures = 0;
                 match read {
                     Read::Text(text) => text,
-                    Read::Unchanged | Read::NoText => return Ok(()),
+                    Read::Image(image) => {
+                        self.offer_image(image);
+                        return Ok(());
+                    }
+                    Read::Unchanged | Read::Nothing => return Ok(()),
                 }
             }
             Err(error) => {
@@ -264,7 +310,7 @@ impl<'a> Engine<'a> {
                 Ok((id, frame)) => {
                     let bytes = clip.text.len();
                     log(format!("发送 {bytes} 字节"));
-                    (self.notify)(Event::Sent { bytes });
+                    (self.notify)(Event::Sent { bytes, image: false });
                     self.remember(id.clone());
                     self.pending = Some(Pending { id, frame });
                 }
@@ -273,7 +319,53 @@ impl<'a> Engine<'a> {
         }
         self.last_change = clip.ts;
         self.last_text = Some(clip.text);
+        self.last_image = None;
         Ok(())
+    }
+
+    fn offer_image(&mut self, image: Image) {
+        let fingerprint = Some(image.fingerprint());
+        if self.last_image == fingerprint {
+            return;
+        }
+        self.last_image = fingerprint;
+        self.last_text = None;
+        self.last_change = now_ms();
+        if self.send {
+            let _ = self.uploads.send(image);
+        }
+    }
+
+    /// 处理后台线程已完成的传输。
+    fn collect_outcomes(&mut self) {
+        while let Ok(outcome) = self.outcomes.try_recv() {
+            match outcome {
+                Outcome::File(event) => (self.notify)(Event::File(event)),
+                Outcome::ImageSent { bytes } => (self.notify)(Event::Sent { bytes, image: true }),
+                Outcome::ImageReceived { image, bytes, meta, clipboard } => {
+                    if clipboard == self.last_change {
+                        self.apply_image(image, bytes, meta);
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_image(&mut self, image: Image, bytes: usize, meta: Meta) {
+        if self.last_image == Some(image.fingerprint()) {
+            return;
+        }
+        match self.clipboard.write_image(&image) {
+            Ok(fingerprint) => {
+                log(format!("收到图片（{bytes} 字节），来自 {}", meta.dev));
+                (self.notify)(Event::Received { bytes, image: true, device: meta.dev });
+                self.last_change = meta.ts;
+                self.last_image = Some(fingerprint);
+                self.last_text = None;
+                self.pending = None;
+            }
+            Err(error) => log(format!("无法写入剪贴板：{error:#}")),
+        }
     }
 
     fn handle(&mut self, text: &str) {
@@ -293,7 +385,21 @@ impl<'a> Engine<'a> {
                     Err(error) => log(format!("忽略一条消息：{error:#}")),
                 }
             }
+            "file" | "image" if self.receive => match self.keys.open_meta(&frame) {
+                Ok(meta) => self.queue_download(frame, meta),
+                Err(error) => log(format!("忽略一个文件：{error:#}")),
+            },
             _ => {}
+        }
+    }
+
+    fn queue_download(&mut self, frame: Frame, meta: Meta) {
+        let image = frame.t == "image";
+        // 补收的图片若早于本机最后一次复制，就不覆盖。
+        let outdated = image && (!self.images || (frame.replay && meta.ts <= self.last_change));
+        if meta.from != self.id && !outdated {
+            let clipboard = self.last_change;
+            let _ = self.downloads.send(Incoming { id: frame.id, image, meta, clipboard });
         }
     }
 
@@ -312,9 +418,10 @@ impl<'a> Engine<'a> {
             Ok(()) => {
                 let bytes = clip.text.len();
                 log(format!("收到 {bytes} 字节，来自 {}", clip.dev));
-                (self.notify)(Event::Received { bytes, device: clip.dev });
+                (self.notify)(Event::Received { bytes, image: false, device: clip.dev });
                 self.last_change = clip.ts;
                 self.last_text = Some(clip.text);
+                self.last_image = None;
                 // 更新的内容已到，旧的待发内容不必再发。
                 self.pending = None;
             }
@@ -335,9 +442,6 @@ fn same_text(a: &str, b: &str) -> bool {
     a == b || a.replace("\r\n", "\n") == b.replace("\r\n", "\n")
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
-}
 
 #[cfg(test)]
 mod tests {

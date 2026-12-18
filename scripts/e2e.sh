@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 多端联调：本地运行 Worker，用三个独立的虚拟 X 显示器模拟三台设备。
-# 依赖：Xvfb、xclip、curl、Node，且已在 worker/ 中执行过 npm install。
+# 依赖：Xvfb、xclip、ImageMagick、curl、Node，且已在 worker/ 中执行过 npm install。
 # 用法：scripts/e2e.sh <clipsync 可执行文件的绝对路径>
 set -euo pipefail
 
@@ -62,6 +62,7 @@ for display in :91 :92 :93; do start_display "$display"; done
 link=$(CLIPSYNC_CONFIG_DIR="$tmp/a" "$bin" init http://127.0.0.1:8787 | grep '^clipsync://')
 CLIPSYNC_CONFIG_DIR="$tmp/b" "$bin" pair "$link"
 CLIPSYNC_CONFIG_DIR="$tmp/c" "$bin" pair "$link"
+for name in a b c; do CLIPSYNC_CONFIG_DIR="$tmp/$name" "$bin" folder "$tmp/$name/files" > /dev/null; done
 start_client a :91
 start_client b :92
 
@@ -83,7 +84,50 @@ wait_for "300 KB: c -> b" has :92 "$large"
 
 # 每台设备只应发送过自己复制的那一条，否则说明内容在来回传递。
 for name in a b c; do
-  count=$(grep -c 发送 "$tmp/$name.log")
+  count=$(grep -c '发送 ' "$tmp/$name.log")
   [ "$count" = 1 ] || { echo "FAILED: $name sent $count clips, expected 1" >&2; exit 1; }
 done
+# ---- 图片 ----
+same_image() { # <显示器> <文件>
+  DISPLAY=$1 timeout 2 xclip -selection clipboard -t image/png -o > "$tmp/got.png" 2> /dev/null \
+    && [ "$(compare -metric AE "$tmp/got.png" "$2" null: 2>&1)" = 0 ]
+}
+convert -size 640x400 plasma:fractal "$tmp/shot.png"
+DISPLAY=:91 xclip -selection clipboard -t image/png -i "$tmp/shot.png" > /dev/null 2>&1
+wait_for "image: a -> b" same_image :92 "$tmp/shot.png"
+wait_for "image: a -> c" same_image :93 "$tmp/shot.png"
+copy :92 "text after image"
+wait_for "text replaces the image" has :91 "text after image"
+sleep 3
+for name in b c; do
+  if grep -q 发送图片 "$tmp/$name.log"; then echo "FAILED: $name sent the image back" >&2; exit 1; fi
+done
+
+# ---- 文件 ----
+send_from() { CLIPSYNC_CONFIG_DIR="$tmp/$1" "$bin" send "${@:2}"; }
+head -c 5000000 /dev/urandom > "$tmp/报告 v1.bin"
+: > "$tmp/empty.txt"
+send_from a "$tmp/报告 v1.bin" "$tmp/empty.txt"
+for name in b c; do
+  wait_for "5 MB file: a -> $name" cmp "$tmp/报告 v1.bin" "$tmp/$name/files/报告 v1.bin"
+  wait_for "empty file: a -> $name" test -f "$tmp/$name/files/empty.txt"
+done
+send_from b "$tmp/报告 v1.bin"
+wait_for "file: b -> a" cmp "$tmp/报告 v1.bin" "$tmp/a/files/报告 v1.bin"
+wait_for "same name is kept apart" cmp "$tmp/报告 v1.bin" "$tmp/c/files/报告 v1 (1).bin"
+[ "$(ls "$tmp/a/files")" = "报告 v1.bin" ] || { echo "FAILED: a received its own files" >&2; exit 1; }
+[ -z "$(find "$tmp" -name '*.clipsync-part')" ] || { echo "FAILED: partial files left" >&2; exit 1; }
+
+head -c 100000000 /dev/zero > "$tmp/limit.bin"
+send_from a "$tmp/limit.bin"
+wait_for "100 MB file: a -> b" cmp "$tmp/limit.bin" "$tmp/b/files/limit.bin"
+echo >> "$tmp/limit.bin"
+if send_from a "$tmp/limit.bin"; then echo "FAILED: a file over the limit was accepted" >&2; exit 1; fi
+echo "ok: a file over the limit is rejected"
+
+CLIPSYNC_CONFIG_DIR="$tmp/d" "$bin" pair "$link"
+CLIPSYNC_CONFIG_DIR="$tmp/d" "$bin" folder "$tmp/d/files" > /dev/null
+start_display :94
+start_client d :94
+wait_for "late joiner receives earlier files" cmp "$tmp/报告 v1.bin" "$tmp/d/files/报告 v1.bin"
 echo "all good"

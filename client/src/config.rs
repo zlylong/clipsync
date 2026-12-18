@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::{decode_key, encode_key, random};
+use crate::protocol::{decode_key, encode_key, random, random_id};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {
@@ -15,12 +15,21 @@ pub struct Config {
     pub key: String,
     /// 本机名称，会加密后随内容发送。
     pub device: String,
+    /// 本机的随机标识，用来忽略自己发出的文件。
+    #[serde(default)]
+    pub id: String,
     /// 是否发送本机复制的内容。
     #[serde(default = "enabled")]
     pub send: bool,
     /// 是否接收其他设备的内容。
     #[serde(default = "enabled")]
     pub receive: bool,
+    /// 是否同步截图等图片。
+    #[serde(default = "enabled")]
+    pub images: bool,
+    /// 收到的文件存放在哪里；为空时使用下载目录中的 ClipSync 文件夹。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PathBuf>,
     /// 在 Windows 界面中暂停了同步；重启后仍然有效。
     #[serde(default)]
     pub paused: bool,
@@ -31,12 +40,30 @@ fn enabled() -> bool {
 }
 
 impl Config {
-    fn new(server: String, key: String) -> Self {
-        Self { server, key, device: device_name(), send: true, receive: true, paused: false }
+    fn new(server: String, key: String) -> Result<Self> {
+        Ok(Self {
+            server,
+            key,
+            device: device_name(),
+            id: random_id()?,
+            send: true,
+            receive: true,
+            images: true,
+            folder: None,
+            paused: false,
+        })
+    }
+
+    /// 收到的文件存放的文件夹，不一定已经存在。
+    pub fn folder(&self) -> Result<PathBuf> {
+        match &self.folder {
+            Some(folder) => Ok(folder.clone()),
+            None => Ok(downloads_dir()?.join("ClipSync")),
+        }
     }
 
     pub fn generate(server: &str) -> Result<Self> {
-        Ok(Self::new(normalize_server(server)?, encode_key(&random::<32>()?)))
+        Self::new(normalize_server(server)?, encode_key(&random::<32>()?))
     }
 
     pub fn from_link(link: &str) -> Result<Self> {
@@ -54,7 +81,7 @@ impl Config {
         };
         let key = field("key")?;
         decode_key(key)?;
-        Ok(Self::new(normalize_server(field("server")?)?, key.to_string()))
+        Self::new(normalize_server(field("server")?)?, key.to_string())
     }
 
     /// 服务器地址只含 scheme、主机和端口，无需转义即可放进查询串。
@@ -67,7 +94,14 @@ impl Config {
         let text = fs::read_to_string(&path).with_context(|| {
             format!("无法读取 {}；请先运行 clipsync init 或 clipsync pair", path.display())
         })?;
-        serde_json::from_str(&text).with_context(|| format!("{} 格式错误", path.display()))
+        let mut config: Self = serde_json::from_str(&text)
+            .with_context(|| format!("{} 格式错误", path.display()))?;
+        if config.id.is_empty() {
+            // 旧版本的配置没有标识。
+            config.id = random_id()?;
+            config.save()?;
+        }
+        Ok(config)
     }
 
     pub fn save(&self) -> Result<PathBuf> {
@@ -108,6 +142,62 @@ pub fn user_config_base() -> Result<PathBuf> {
         env_path("XDG_CONFIG_HOME").or_else(|| env_path("HOME").map(|home| home.join(".config")))
     };
     base.ok_or_else(|| anyhow!("找不到用户配置目录"))
+}
+
+#[cfg(windows)]
+fn downloads_dir() -> Result<PathBuf> {
+    use std::ffi::{c_void, OsString};
+    use std::os::windows::ffi::OsStringExt;
+
+    #[repr(C)]
+    struct Guid(u32, u16, u16, [u8; 8]);
+    const DOWNLOADS: Guid =
+        Guid(0x374D_E290, 0x123F, 0x4565, [0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B]);
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetKnownFolderPath(
+            id: *const Guid,
+            flags: u32,
+            token: *mut c_void,
+            path: *mut *mut u16,
+        ) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(memory: *mut c_void);
+    }
+
+    let mut path = std::ptr::null_mut();
+    // SAFETY: 成功时 path 指向以 NUL 结尾的字符串；无论成败都由我们释放。
+    let folder = unsafe {
+        let result = SHGetKnownFolderPath(&DOWNLOADS, 0, std::ptr::null_mut(), &mut path);
+        let folder = (result == 0).then(|| {
+            let length = (0..).take_while(|&i| *path.add(i) != 0).count();
+            PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(path, length)))
+        });
+        CoTaskMemFree(path.cast());
+        folder
+    };
+    folder.ok_or_else(|| anyhow!("找不到下载目录"))
+}
+
+/// 桌面环境把下载目录（可能是本地化的名称）记录在 user-dirs.dirs 中。
+#[cfg(not(windows))]
+fn downloads_dir() -> Result<PathBuf> {
+    let home = env_path("HOME").ok_or_else(|| anyhow!("找不到用户目录"))?;
+    let text = fs::read_to_string(user_config_base()?.join("user-dirs.dirs")).unwrap_or_default();
+    Ok(parse_user_dirs(&text, &home).unwrap_or_else(|| home.join("Downloads")))
+}
+
+#[cfg(not(windows))]
+fn parse_user_dirs(text: &str, home: &Path) -> Option<PathBuf> {
+    let value = text.lines().find_map(|line| line.trim().strip_prefix("XDG_DOWNLOAD_DIR="))?;
+    let value = value.trim_matches('"');
+    match value.strip_prefix("$HOME") {
+        // 指向用户目录本身表示没有设置。
+        Some(rest) => Some(rest.trim_matches('/')).filter(|r| !r.is_empty()).map(|r| home.join(r)),
+        None => Some(PathBuf::from(value)).filter(|path| path.is_absolute()),
+    }
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {
@@ -175,7 +265,9 @@ mod tests {
     #[test]
     fn link_round_trips() {
         let config = Config::generate("https://a.example.com:8443").unwrap();
-        assert_eq!(Config::from_link(&config.link()).unwrap(), config);
+        let joined = Config::from_link(&config.link()).unwrap();
+        assert_eq!(joined.link(), config.link());
+        assert_ne!(joined.id, config.id);
         assert!(Config::from_link("clipsync://pair?key=short&server=https://a").is_err());
         assert!(Config::from_link("https://a.example.com").is_err());
     }
@@ -184,6 +276,17 @@ mod tests {
     fn reads_configs_written_by_older_versions() {
         let config: Config =
             serde_json::from_str(r#"{"server":"https://a","key":"k","device":"d"}"#).unwrap();
-        assert!(config.send && config.receive && !config.paused);
+        assert!(config.send && config.receive && config.images && !config.paused);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn finds_the_download_folder() {
+        let home = Path::new("/home/a");
+        let find = |text| parse_user_dirs(text, home);
+        assert_eq!(find("#x\nXDG_DOWNLOAD_DIR=\"$HOME/下载\"\n"), Some("/home/a/下载".into()));
+        assert_eq!(find("XDG_DOWNLOAD_DIR=\"/data/dl\""), Some("/data/dl".into()));
+        assert_eq!(find("XDG_DOWNLOAD_DIR=\"$HOME/\""), None);
+        assert_eq!(find(""), None);
     }
 }

@@ -8,6 +8,8 @@ use crate::config::config_dir;
 use crate::protocol::hex;
 
 pub const SHOW: &str = "show";
+/// 有文件等待发送。
+pub const SEND: &str = "send";
 pub const QUIT: &str = "quit";
 
 type Handle = *mut c_void;

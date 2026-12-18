@@ -1,6 +1,8 @@
 //! 加密与消息格式。Android 端的 `Protocol.kt` 必须与这里保持一致，
 //! 两边的单元测试使用同一组向量（由浏览器 WebCrypto 生成）。
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{anyhow, bail, Result};
@@ -12,6 +14,10 @@ use sha2::{Digest, Sha256};
 
 /// 与 Worker 的 MAX_FRAME 一致。
 pub const MAX_FRAME: usize = 1_000_000;
+/// 单个文件的上限，取 Cloudflare 免费和 Pro 套餐的请求体上限。
+pub const MAX_FILE: u64 = 100_000_000;
+/// 文件每块的明文大小。
+pub const CHUNK: usize = 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Frame {
@@ -33,6 +39,18 @@ pub struct Clip {
     /// 来源设备名。
     pub dev: String,
     pub text: String,
+}
+
+/// 随文件或图片一起加密的信息。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Meta {
+    pub ts: u64,
+    /// 来源设备名。
+    pub dev: String,
+    /// 来源设备的随机标识，用来忽略自己发出的内容。
+    pub from: String,
+    pub name: String,
+    pub size: u64,
 }
 
 pub struct Keys {
@@ -59,7 +77,7 @@ impl Keys {
 
     /// 加密一条内容，返回消息 ID 和可直接发送的 JSON 帧。
     pub fn seal(&self, clip: &Clip) -> Result<(String, String)> {
-        let id = hex(&random::<16>()?);
+        let id = random_id()?;
         let nonce = random::<12>()?;
         let plain = serde_json::to_vec(clip)?;
         let sealed = self.encrypt(&id, &nonce, &plain)?;
@@ -77,25 +95,68 @@ impl Keys {
     }
 
     pub fn open(&self, frame: &Frame) -> Result<Clip> {
+        Ok(serde_json::from_slice(&self.open_frame(&frame.id, frame)?)?)
+    }
+
+    /// 加密文件信息，返回 base64url 编码的 nonce 和密文。
+    pub fn seal_meta(&self, id: &str, meta: &Meta) -> Result<(String, String)> {
+        let nonce = random::<12>()?;
+        let sealed = self.encrypt(&meta_label(id), &nonce, &serde_json::to_vec(meta)?)?;
+        Ok((URL_SAFE_NO_PAD.encode(nonce), URL_SAFE_NO_PAD.encode(sealed)))
+    }
+
+    pub fn open_meta(&self, frame: &Frame) -> Result<Meta> {
+        Ok(serde_json::from_slice(&self.open_frame(&meta_label(&frame.id), frame)?)?)
+    }
+
+    /// 加密一块数据，nonce 放在密文之前。`label` 说明它的用途和位置，解密时必须相同。
+    pub fn seal_bytes(&self, label: &str, plain: &[u8]) -> Result<Vec<u8>> {
+        let nonce = random::<12>()?;
+        let mut out = nonce.to_vec();
+        out.extend(self.encrypt(label, &nonce, plain)?);
+        Ok(out)
+    }
+
+    pub fn open_bytes(&self, label: &str, sealed: &[u8]) -> Result<Vec<u8>> {
+        let (nonce, sealed) = sealed.split_at_checked(12).ok_or_else(|| anyhow!("数据不完整"))?;
+        self.decrypt(label, nonce, sealed)
+    }
+
+    fn open_frame(&self, label: &str, frame: &Frame) -> Result<Vec<u8>> {
         let nonce = URL_SAFE_NO_PAD.decode(&frame.n)?;
         if nonce.len() != 12 {
             bail!("nonce 长度错误");
         }
-        let sealed = URL_SAFE_NO_PAD.decode(&frame.c)?;
-        let payload = Payload { msg: &sealed, aad: frame.id.as_bytes() };
-        let plain = self
-            .cipher
-            .decrypt(Nonce::from_slice(&nonce), payload)
-            .map_err(|_| anyhow!("解密失败"))?;
-        Ok(serde_json::from_slice(&plain)?)
+        self.decrypt(label, &nonce, &URL_SAFE_NO_PAD.decode(&frame.c)?)
     }
 
-    fn encrypt(&self, id: &str, nonce: &[u8; 12], plain: &[u8]) -> Result<Vec<u8>> {
-        let payload = Payload { msg: plain, aad: id.as_bytes() };
+    fn decrypt(&self, label: &str, nonce: &[u8], sealed: &[u8]) -> Result<Vec<u8>> {
+        let payload = Payload { msg: sealed, aad: label.as_bytes() };
+        self.cipher.decrypt(Nonce::from_slice(nonce), payload).map_err(|_| anyhow!("解密失败"))
+    }
+
+    fn encrypt(&self, label: &str, nonce: &[u8; 12], plain: &[u8]) -> Result<Vec<u8>> {
+        let payload = Payload { msg: plain, aad: label.as_bytes() };
         self.cipher
             .encrypt(Nonce::from_slice(nonce), payload)
             .map_err(|_| anyhow!("加密失败"))
     }
+}
+
+fn meta_label(id: &str) -> String {
+    format!("{id}/meta")
+}
+
+pub fn chunk_count(size: u64) -> u64 {
+    size.div_ceil(CHUNK as u64)
+}
+
+pub fn random_id() -> Result<String> {
+    Ok(hex(&random::<16>()?))
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 pub fn random<const N: usize>() -> Result<[u8; N]> {
@@ -170,7 +231,32 @@ mod tests {
         let frame: Frame = serde_json::from_str(&frame).unwrap();
         assert_eq!(frame.id, id);
         assert_eq!(keys().open(&frame).unwrap(), clip);
+        assert!(keys().open_meta(&frame).is_err());
         let big = Clip { ts: 1, dev: "a".into(), text: "x".repeat(MAX_FRAME) };
         assert!(keys().seal(&big).is_err());
+    }
+
+    /// 向量与 Android 端的 ProtocolTest.kt 相同。
+    #[test]
+    fn opens_file_vectors() {
+        let frame = Frame {
+            t: "file".into(),
+            id: ID.into(),
+            n: NONCE.into(),
+            c: "-QLukAwTFBKgMbpW4XMSGs_IYLbi_pwjfrduF06n64SSGElA0c1K3XGk4H4QoDA81dcaQi_BC77AY0ZsZijgQBSiyuRraeiH6YWxCMX1uARbtDRvTKmnE5ZnEeX6iQ".into(),
+            replay: false,
+        };
+        let meta = keys().open_meta(&frame).unwrap();
+        assert_eq!((meta.name.as_str(), meta.size, meta.from.as_str()), ("报告.pdf", 5, "ab12"));
+        let chunk = URL_SAFE_NO_PAD.decode("ZGVmZ2hpamtsbW5v6kX2j0H1Jldns93UNHx3sJmsHCfV").unwrap();
+        assert_eq!(keys().open_bytes(&format!("{ID}/0/1"), &chunk).unwrap(), b"hello");
+        assert!(keys().open_bytes(&format!("{ID}/1/2"), &chunk).is_err());
+        assert!(keys().open_bytes(ID, &chunk[..5]).is_err());
+    }
+
+    #[test]
+    fn counts_chunks() {
+        let chunk = CHUNK as u64;
+        assert_eq!([0, 1, chunk, chunk + 1, MAX_FILE].map(chunk_count), [0, 1, 1, 2, 96]);
     }
 }

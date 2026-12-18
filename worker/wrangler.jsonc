@@ -11,6 +11,8 @@
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }],
   "vars": {
     // 最近一条（密文）保留多久，供刚上线的设备补收；设为 "0" 则完全不保存。
-    "CLIP_TTL_SECONDS": "3600"
+    "CLIP_TTL_SECONDS": "3600",
+    // 文件和图片（密文）保留多久；设为 "0" 则关闭文件和图片传输。
+    "FILE_TTL_SECONDS": "3600"
   }
 }

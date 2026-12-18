@@ -1,9 +1,10 @@
+use std::path::Path;
 use std::process::ExitCode;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clipsync_core::config::{config_path, Config};
 use clipsync_core::protocol::{decode_key, Keys};
-use clipsync_core::{autostart, instance, sync};
+use clipsync_core::{autostart, files, instance, sync};
 use qrcode::render::unicode::Dense1x2;
 use qrcode::QrCode;
 
@@ -13,6 +14,8 @@ clipsync - 端到端加密的剪贴板同步
 用法：
   clipsync init <服务器地址> [--force]   在第一台设备上生成密钥
   clipsync pair <配对链接> [--force]     在其他设备上加入
+  clipsync send <文件>...                发送文件到其他设备（每个不超过 100 MB）
+  clipsync folder [路径]                 查看或更改收到的文件存放在哪里
   clipsync link                          再次显示配对链接和二维码
   clipsync room                          显示房间 ID（用于 Worker 的 ALLOWED_ROOMS）
   clipsync run                           在前台运行
@@ -38,6 +41,12 @@ fn execute() -> Result<()> {
         ["init", server, "--force"] => init(server, true),
         ["pair", link] => pair(link, false),
         ["pair", link, "--force"] => pair(link, true),
+        ["send", files @ ..] if !files.is_empty() => send(files),
+        ["folder"] => {
+            println!("{}", Config::load()?.folder()?.display());
+            Ok(())
+        }
+        ["folder", path] => set_folder(path),
         ["link"] => show_link(&Config::load()?),
         ["room"] => {
             println!("{}", Keys::derive(&decode_key(&Config::load()?.key)?).room);
@@ -46,7 +55,7 @@ fn execute() -> Result<()> {
         ["run"] => {
             let config = Config::load()?;
             let _guard = instance::acquire(false)?;
-            sync::run(&config, &Default::default(), &|_| {})
+            sync::run(&config, &Default::default(), &clipsync_core::desktop_notify)
         }
         ["run", "--background"] => clipsync_core::run_background(),
         ["install"] => {
@@ -86,6 +95,36 @@ fn pair(link: &str, force: bool) -> Result<()> {
     let config = Config::from_link(link)?;
     save(&config, force)?;
     println!("已配对：{}。运行 clipsync install 开始同步。", config.server);
+    Ok(())
+}
+
+fn send(paths: &[&str]) -> Result<()> {
+    let relay = files::Relay::new(&Config::load()?)?;
+    let mut failed = 0;
+    for path in paths {
+        let path = Path::new(path);
+        let name = files::file_name(path);
+        match relay.send_file(path, &|percent| eprint!("\r{name}：{percent}%")) {
+            Ok(bytes) => eprintln!("\r{name}：已发送 {bytes} 字节"),
+            Err(error) => {
+                eprintln!("\r{name}：未发送，{error:#}");
+                failed += 1;
+            }
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} 个文件未发送");
+    }
+    Ok(())
+}
+
+fn set_folder(path: &str) -> Result<()> {
+    std::fs::create_dir_all(path).with_context(|| format!("无法创建文件夹 {path}"))?;
+    let mut config = Config::load()?;
+    let folder = std::path::absolute(path)?;
+    println!("收到的文件将存放在 {}。若正在运行，重启后生效。", folder.display());
+    config.folder = Some(folder);
+    config.save()?;
     Ok(())
 }
 

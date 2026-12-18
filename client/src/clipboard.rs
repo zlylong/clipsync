@@ -1,19 +1,71 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Cursor;
 use std::time::Duration;
 
-use arboard::{Clipboard, Error};
+use anyhow::{anyhow, Context};
+use arboard::{Clipboard, Error, ImageData};
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageReader};
 
 pub enum Read {
-    /// 自上次读取后没有变化（仅 Windows 能廉价判断）。
+    /// 自上次读取后没有变化。
     Unchanged,
-    /// 为空、不是文本，或被来源程序标记为不可记录。
-    NoText,
+    /// 为空、类型不支持，或被来源程序标记为不可记录。
+    Nothing,
     Text(String),
+    Image(Image),
+}
+
+/// 剪贴板中的图片，逐行排列的 RGBA 像素。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Image {
+    width: usize,
+    height: usize,
+    pixels: Vec<u8>,
+}
+
+impl Image {
+    pub fn encode(&self) -> anyhow::Result<Vec<u8>> {
+        let mut png = Vec::new();
+        PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Adaptive)
+            .write_image(
+                &self.pixels,
+                self.width as u32,
+                self.height as u32,
+                ExtendedColorType::Rgba8,
+            )
+            .context("无法编码图片")?;
+        Ok(png)
+    }
+
+    /// 手机可能发来 JPEG，其中的旋转信息需要应用到像素上。
+    pub fn decode(data: &[u8]) -> anyhow::Result<Self> {
+        let mut decoder = ImageReader::new(Cursor::new(data)).with_guessed_format()?.into_decoder()?;
+        let orientation = decoder.orientation()?;
+        let mut image = DynamicImage::from_decoder(decoder)?;
+        image.apply_orientation(orientation);
+        let image = image.into_rgba8();
+        Ok(Self {
+            width: image.width() as usize,
+            height: image.height() as usize,
+            pixels: image.into_raw(),
+        })
+    }
+
+    /// 用来判断两张图片是否相同。
+    pub fn fingerprint(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        (self.width, self.height, &self.pixels).hash(&mut hasher);
+        hasher.finish()
+    }
 }
 
 pub struct SystemClipboard {
     inner: Clipboard,
     #[cfg(windows)]
     sequence: Option<u32>,
+    #[cfg(not(windows))]
+    changes: x11::Changes,
 }
 
 impl SystemClipboard {
@@ -22,24 +74,38 @@ impl SystemClipboard {
             inner: Clipboard::new()?,
             #[cfg(windows)]
             sequence: None,
+            #[cfg(not(windows))]
+            changes: x11::Changes::new(),
         })
     }
 
+    /// 没有文本时才尝试读取图片；`images` 为假时不读取图片。
     #[cfg(windows)]
-    pub fn read(&mut self) -> Result<Read, Error> {
+    pub fn read(&mut self, images: bool) -> Result<Read, Error> {
         let sequence = win32::sequence_number();
         if self.sequence == Some(sequence) {
             return Ok(Read::Unchanged);
         }
-        let read = if win32::is_private() { Read::NoText } else { self.read_text()? };
+        let read = if win32::is_private() {
+            Read::Nothing
+        } else {
+            match self.read_text()? {
+                Read::Nothing if images => self.read_image()?,
+                read => read,
+            }
+        };
         // 只有成功读取才记录，剪贴板被占用时下次会重试。
         self.sequence = Some(sequence);
         Ok(read)
     }
 
     #[cfg(not(windows))]
-    pub fn read(&mut self) -> Result<Read, Error> {
-        self.read_text()
+    pub fn read(&mut self, images: bool) -> Result<Read, Error> {
+        match self.read_text()? {
+            // 读取图片的开销较大，只在剪贴板可能变化过时进行。
+            Read::Nothing if images && self.changes.take() => self.read_image(),
+            read => Ok(read),
+        }
     }
 
     /// 写入不应被剪贴板历史、云剪贴板或其他同步工具记录的内容，例如配对链接。
@@ -56,22 +122,54 @@ impl SystemClipboard {
 
     fn read_text(&mut self) -> Result<Read, Error> {
         match self.inner.get_text() {
-            Ok(text) if text.is_empty() => Ok(Read::NoText),
+            Ok(text) if text.is_empty() => Ok(Read::Nothing),
             Ok(text) => Ok(Read::Text(text)),
-            Err(Error::ContentNotAvailable | Error::ConversionFailure) => Ok(Read::NoText),
+            Err(Error::ContentNotAvailable | Error::ConversionFailure) => Ok(Read::Nothing),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn read_image(&mut self) -> Result<Read, Error> {
+        match self.inner.get_image() {
+            Ok(image) => Ok(Read::Image(Image {
+                width: image.width,
+                height: image.height,
+                pixels: image.bytes.into_owned(),
+            })),
+            Err(Error::ContentNotAvailable | Error::ConversionFailure) => Ok(Read::Nothing),
             Err(error) => Err(error),
         }
     }
 
     pub fn write(&mut self, text: &str) -> Result<(), Error> {
-        // Windows 上剪贴板可能正被其他程序占用，短暂重试。
+        self.retry(|clipboard| clipboard.set_text(text))
+    }
+
+    /// 写入图片，返回剪贴板中实际内容的指纹：系统转换格式时可能改变个别像素。
+    pub fn write_image(&mut self, image: &Image) -> anyhow::Result<u64> {
+        self.retry(|clipboard| {
+            clipboard.set_image(ImageData {
+                width: image.width,
+                height: image.height,
+                bytes: (&image.pixels[..]).into(),
+            })
+        })
+        .map_err(|error| anyhow!(error))?;
+        Ok(match self.read_image() {
+            Ok(Read::Image(stored)) => stored.fingerprint(),
+            _ => image.fingerprint(),
+        })
+    }
+
+    /// Windows 上剪贴板可能正被其他程序占用，短暂重试。
+    fn retry(&mut self, write: impl Fn(&mut Clipboard) -> Result<(), Error>) -> Result<(), Error> {
         for _ in 0..5 {
-            match self.inner.set_text(text) {
+            match write(&mut self.inner) {
                 Err(Error::ClipboardOccupied) => std::thread::sleep(Duration::from_millis(50)),
                 result => return result,
             }
         }
-        self.inner.set_text(text)
+        write(&mut self.inner)
     }
 }
 
@@ -101,5 +199,95 @@ mod win32 {
                     format != 0 && IsClipboardFormatAvailable(format) != 0
                 }
             })
+    }
+}
+
+#[cfg(not(windows))]
+mod x11 {
+    use std::error::Error;
+    use std::time::{Duration, Instant};
+
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
+    use x11rb::protocol::xproto::{ConnectionExt as _, CreateWindowAux, WindowClass};
+    use x11rb::protocol::Event;
+    use x11rb::rust_connection::RustConnection;
+
+    /// Wayland 上无法得知剪贴板何时变化，只能定期检查。
+    const POLL: Duration = Duration::from_secs(2);
+
+    /// 判断剪贴板自上次检查后是否可能变化过。
+    pub enum Changes {
+        Watch { connection: RustConnection, changed: bool },
+        Poll(Option<Instant>),
+    }
+
+    impl Changes {
+        pub fn new() -> Self {
+            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                return Self::Poll(None);
+            }
+            match watch() {
+                Ok(connection) => Self::Watch { connection, changed: true },
+                Err(_) => Self::Poll(None),
+            }
+        }
+
+        pub fn take(&mut self) -> bool {
+            match self {
+                Self::Watch { connection, changed } => {
+                    loop {
+                        match connection.poll_for_event() {
+                            Ok(Some(Event::XfixesSelectionNotify(_))) => *changed = true,
+                            Ok(Some(_)) => {}
+                            Ok(None) => break,
+                            Err(_) => {
+                                *self = Self::Poll(None);
+                                return true;
+                            }
+                        }
+                    }
+                    std::mem::take(changed)
+                }
+                Self::Poll(last) => {
+                    let due = last.is_none_or(|last| last.elapsed() >= POLL);
+                    if due {
+                        *last = Some(Instant::now());
+                    }
+                    due
+                }
+            }
+        }
+    }
+
+    /// 让 X 服务器在剪贴板所有者变化时通知一个不可见的窗口。
+    fn watch() -> Result<RustConnection, Box<dyn Error>> {
+        let (connection, screen) = x11rb::connect(None)?;
+        let screen = &connection.setup().roots[screen];
+        let (root, visual) = (screen.root, screen.root_visual);
+        let window = connection.generate_id()?;
+        let class = WindowClass::INPUT_OUTPUT;
+        let options = CreateWindowAux::new();
+        connection.create_window(0, window, root, 0, 0, 1, 1, 0, class, visual, &options)?;
+        let clipboard = connection.intern_atom(false, b"CLIPBOARD")?.reply()?.atom;
+        connection.xfixes_query_version(5, 0)?.reply()?;
+        let mask = SelectionEventMask::SET_SELECTION_OWNER;
+        connection.xfixes_select_selection_input(window, clipboard, mask)?.check()?;
+        Ok(connection)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn images_round_trip_through_png() {
+        let pixels = (0..4 * 3 * 2).map(|i| i * 10).collect();
+        let image = Image { width: 3, height: 2, pixels };
+        let decoded = Image::decode(&image.encode().unwrap()).unwrap();
+        assert_eq!(decoded, image);
+        assert_eq!(decoded.fingerprint(), image.fingerprint());
+        assert!(Image::decode(b"not an image").is_err());
     }
 }

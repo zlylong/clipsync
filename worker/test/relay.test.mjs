@@ -79,3 +79,76 @@ test("closes on malformed frames", async () => {
   a.send({ t: "clip", id: "nope" });
   assert.equal(await closed, 1008);
 });
+
+const newId = () => randomBytes(16).toString("hex");
+const newInfo = (t, chunks) => ({
+  t,
+  n: randomBytes(12).toString("base64url"),
+  c: randomBytes(64).toString("base64url"),
+  chunks,
+});
+
+function files(token) {
+  const call = (method, path, body) =>
+    fetch(`${BASE}/files/${path}`, { method, body, headers: { Authorization: `Bearer ${token}` } });
+  return {
+    put: async (id, index, data) => (await call("PUT", `${id}/${index}`, data)).status,
+    finish: async (id, info) => (await call("POST", id, JSON.stringify(info))).status,
+    get: async (id, index) => {
+      const response = await call("GET", `${id}/${index}`);
+      return response.status === 200 ? Buffer.from(await response.arrayBuffer()) : response.status;
+    },
+  };
+}
+
+test("stores a file in chunks, announces it and replays it", async () => {
+  const token = newToken();
+  const { put, finish, get } = files(token);
+  const peer = await open(token);
+  const id = newId();
+  const chunks = [randomBytes(1024 * 1024 + 28), randomBytes(1000)];
+  const info = newInfo("file", 2);
+  const { chunks: _, ...frame } = { ...info, id };
+
+  assert.equal(await put(id, 1, chunks[1]), 204);
+  assert.equal(await finish(id, info), 409); // 缺少第 0 块
+  assert.equal(await put(id, 0, chunks[0]), 204);
+  assert.equal(await put(id, 0, chunks[0]), 204); // 重试同一块
+  assert.equal(await get(id, 0), 404); // 登记之前不可见
+  assert.equal(await finish(id, info), 204);
+  assert.equal(await finish(id, info), 204); // 重试不会重复通知
+  assert.deepEqual(JSON.parse(await peer.next()), frame);
+  peer.send("ping");
+  assert.equal(await peer.next(), "pong");
+
+  assert.ok(chunks[0].equals(await get(id, 0)));
+  assert.ok(chunks[1].equals(await get(id, 1)));
+  assert.equal(await put(id, 0, chunks[1]), 409); // 完成后不可改写
+  assert.equal(await files(newToken()).get(id, 0), 404); // 其他房间读不到
+
+  const late = await open(token);
+  assert.deepEqual(JSON.parse(await late.next()), { ...frame, replay: true });
+  for (const p of [peer, late]) p.ws.terminate();
+});
+
+test("accepts an empty file and keeps only the latest image", async () => {
+  const token = newToken();
+  const { put, finish, get } = files(token);
+  assert.equal(await finish(newId(), newInfo("file", 0)), 204);
+  const [first, second] = [newId(), newId()];
+  for (const id of [first, second]) {
+    assert.equal(await put(id, 0, randomBytes(10)), 204);
+    assert.equal(await finish(id, newInfo("image", 1)), 204);
+  }
+  assert.equal(await get(first, 0), 404);
+  assert.equal((await get(second, 0)).length, 10);
+});
+
+test("rejects invalid uploads", async () => {
+  const { put, finish, get } = files(newToken());
+  assert.equal(await put(newId(), 0, randomBytes(1024 * 1024 + 29)), 413);
+  assert.equal(await put(newId(), 96, randomBytes(1)), 413);
+  assert.equal(await put("nope", 0, randomBytes(1)), 404);
+  assert.equal(await finish(newId(), { t: "file" }), 400);
+  assert.equal(await files("short").put(newId(), 0, randomBytes(1)), 401);
+});

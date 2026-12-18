@@ -61,7 +61,9 @@
   .status:is([data-state=waiting], [data-state=error]) .alert { display: inline; }
   #server { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #detail { margin-top: 12px; padding: 10px 12px; overflow-wrap: anywhere; user-select: text; }
-  #last { margin-top: 12px; }
+  #last { margin-top: 12px; overflow-wrap: anywhere; }
+  #folder { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row > span + button, .row > button + button { margin-left: -8px; }
 
   .row { display: flex; align-items: center; gap: 16px; min-height: 48px; padding: 8px 14px; }
   .row + .row { border-top: 1px solid var(--line); }
@@ -126,6 +128,16 @@
     <div class="card">
       <label class="row"><span>发送本机复制的内容</span><input type="checkbox" data-name="send"></label>
       <label class="row"><span>接收其他设备的内容</span><input type="checkbox" data-name="receive"></label>
+      <label class="row"><span>同步截图和图片</span><input type="checkbox" data-name="images"></label>
+    </div>
+
+    <h2>文件</h2>
+    <div class="card">
+      <label class="row"><span>在文件右键菜单中显示“发送到我的设备”</span><input type="checkbox" data-name="menu"></label>
+      <div class="row">
+        <span>收到的文件存放在<span id="folder" class="muted small"></span></span>
+        <button id="open-folder">打开</button><button id="choose-folder">更改</button>
+      </div>
     </div>
 
     <h2>本机</h2>
@@ -206,10 +218,12 @@
   }
 
   function renderLast() {
-    const last = state?.last;
-    $("last").textContent = !last ? "启动后还没有同步过内容"
-      : last.device === null ? `${ago(last.at)}发送了 ${size(last.bytes)}`
-      : `${ago(last.at)}收到 ${size(last.bytes)}，来自 ${last.device}`;
+    const { last, transfer } = state ?? {};
+    const what = last && (last.item ? `${last.item}（${size(last.bytes)}）` : size(last.bytes));
+    $("last").textContent = transfer ? `正在${transfer.sending ? "发送" : "接收"} ${transfer.name}：${transfer.percent}%`
+      : !last ? "启动后还没有同步过内容"
+      : last.device === null ? `${ago(last.at)}发送了 ${what}`
+      : `${ago(last.at)}收到 ${what}，来自 ${last.device}`;
   }
 
   /* 以下三个函数由程序调用。 */
@@ -229,6 +243,7 @@
     $("detail").textContent = next.detail ?? "";
     for (const box of document.querySelectorAll("[data-name]")) box.checked = next[box.dataset.name];
     if (document.activeElement !== $("device")) $("device").value = next.device;
+    $("folder").textContent = $("folder").title = next.folder;
     $("version").textContent = `ClipSync ${next.version}`;
     renderLast();
     if (first) send({ cmd: "shown" });
@@ -263,6 +278,8 @@
   $("device").addEventListener("keydown", (event) => { if (event.key === "Enter") $("device").blur(); });
   $("share").addEventListener("click", () => send({ cmd: "share" }));
   $("copy").addEventListener("click", () => send({ cmd: "copyLink" }));
+  $("open-folder").addEventListener("click", () => send({ cmd: "openFolder" }));
+  $("choose-folder").addEventListener("click", () => send({ cmd: "chooseFolder" }));
   $("log").addEventListener("click", () => send({ cmd: "openLog" }));
   $("unpair").addEventListener("click", () => $("unpair-dialog").showModal());
   $("unpair-confirm").addEventListener("click", () => { $("unpair-dialog").close(); send({ cmd: "unpair" }); });

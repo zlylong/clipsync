@@ -3,8 +3,10 @@
 //! 同步在后台线程运行，所有界面操作都在主线程，通过 `UserEvent` 汇总到事件循环。
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use qrcode::{Color, QrCode};
@@ -23,17 +25,26 @@ use crate::clipboard::SystemClipboard;
 use crate::config::{cache_dir, config_dir, config_path, Config};
 use crate::icon::{self, Style};
 use crate::log::log;
-use crate::{autostart, instance, signal, sync};
+use crate::protocol::now_ms;
+use crate::{autostart, balloon, explorer, files, instance, signal, sync};
 
 const PAGE: &str = include_str!("../ui/settings.html");
-const WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(460.0, 680.0);
+const WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(460.0, 840.0);
 const TRAY_ICON_SIZE: u32 = 32;
 const WINDOW_ICON_SIZE: u32 = 64;
 const MAX_DEVICE_NAME: usize = 40;
+/// 更大的文件要传一会儿，开始发送时就给出提示。
+const LARGE_FILE: u64 = 10_000_000;
 
 enum UserEvent {
     Show,
     Quit,
+    /// 右键菜单登记了新的待发送文件。
+    SendQueued,
+    /// 由本机发起的文件发送的进展。
+    Upload(files::Event),
+    /// 用户选择了新的存放文件夹。
+    Folder(PathBuf),
     Menu(MenuEvent),
     /// 设置页面发来的命令（JSON）。
     Page(String),
@@ -59,6 +70,8 @@ enum Command {
     Share,
     CopyLink,
     OpenLog,
+    OpenFolder,
+    ChooseFolder,
 }
 
 #[derive(Clone, PartialEq)]
@@ -115,9 +128,19 @@ impl Status {
 /// 最近一次同步。`device` 为空表示由本机发出。
 #[derive(Clone, Serialize)]
 struct Activity {
-    bytes: usize,
+    /// 图片或文件名；为空表示文本。
+    item: Option<String>,
+    bytes: u64,
     device: Option<String>,
     at: u64,
+}
+
+/// 正在进行的文件传输。
+#[derive(Clone, Serialize)]
+struct Transfer {
+    name: String,
+    sending: bool,
+    percent: u8,
 }
 
 /// 传给页面 `render()` 的数据。
@@ -129,8 +152,12 @@ struct PageState<'a> {
     device: &'a str,
     send: bool,
     receive: bool,
+    images: bool,
     autostart: bool,
+    menu: bool,
+    folder: String,
     last: Option<&'a Activity>,
+    transfer: Option<&'a Transfer>,
     version: &'a str,
 }
 
@@ -153,8 +180,11 @@ struct App {
     proxy: EventLoopProxy<UserEvent>,
     config: Option<Config>,
     autostart: bool,
+    menu: bool,
     status: Status,
     last: Option<Activity>,
+    transfer: Option<Transfer>,
+    uploads: Sender<(Config, PathBuf)>,
     /// 当前同步线程的停止标志。
     stop: Option<Arc<AtomicBool>>,
     /// 每次重启同步都会递增，用来忽略旧线程迟到的事件。
@@ -169,18 +199,42 @@ pub fn run(tray_only: bool) -> Result<()> {
     if !tray_only && signal::raise(signal::SHOW) {
         return Ok(()); // 已在运行，由它显示窗口。
     }
-    let guard = instance::acquire(true)?;
+    run_with(instance::acquire(true)?, tray_only)
+}
+
+/// 由文件右键菜单调用：交给正在运行的程序发送；没有运行时由本进程启动并发送。
+pub fn send(path: &Path) -> Result<()> {
+    let entry = explorer::enqueue(path)?;
+    // 多选时会同时启动多个进程，只有一个能成为主程序，其余的等它就绪。
+    for _ in 0..50 {
+        if signal::raise(signal::SEND) {
+            return Ok(());
+        }
+        if let Some(guard) = instance::try_acquire()? {
+            return run_with(guard, true);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = std::fs::remove_file(entry);
+    bail!("clipsync 正以命令行方式运行，请改用 clipsync send")
+}
+
+fn run_with(guard: instance::Guard, tray_only: bool) -> Result<()> {
     crate::log::to_file(&config_dir()?.join("clipsync.log"))?;
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     forward_signal(signal::SHOW, &proxy, || UserEvent::Show);
     forward_signal(signal::QUIT, &proxy, || UserEvent::Quit);
+    forward_signal(signal::SEND, &proxy, || UserEvent::SendQueued);
     forward_tray_events(&proxy);
 
     let mut app = App {
         config: load_config(),
         autostart: autostart::is_enabled(),
+        menu: explorer::is_menu_enabled(),
+        transfer: None,
+        uploads: start_uploader(&proxy),
         status: Status::Unpaired,
         last: None,
         stop: None,
@@ -201,6 +255,7 @@ pub fn run(tray_only: bool) -> Result<()> {
                     Err(error) => log(format!("无法创建托盘图标：{error:#}")),
                 }
                 app.restart_sync();
+                app.send_queued(target);
                 // 没有托盘图标就没有其他入口，此时也要显示窗口。
                 if !tray_only || app.tray.is_none() {
                     app.show(target);
@@ -209,6 +264,12 @@ pub fn run(tray_only: bool) -> Result<()> {
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => app.settings = None,
             Event::UserEvent(UserEvent::Quit) => app.quit(control_flow),
             Event::UserEvent(UserEvent::Show) => app.show(target),
+            Event::UserEvent(UserEvent::SendQueued) => app.send_queued(target),
+            Event::UserEvent(UserEvent::Upload(event)) => app.file_event(event),
+            Event::UserEvent(UserEvent::Folder(folder)) => {
+                let result = app.change(|config| config.folder = Some(folder));
+                app.report(result);
+            }
             Event::UserEvent(UserEvent::Menu(event)) => app.menu(&event, target, control_flow),
             Event::UserEvent(UserEvent::Page(message)) => app.page(&message),
             Event::UserEvent(UserEvent::Sync { generation, event }) => {
@@ -244,6 +305,32 @@ fn forward_signal(
     signal::listen(name, move || {
         let _ = proxy.send_event(event());
     });
+}
+
+/// 依次发送文件的后台线程；不依赖同步连接，暂停时也能发送。
+fn start_uploader(proxy: &EventLoopProxy<UserEvent>) -> Sender<(Config, PathBuf)> {
+    let proxy = proxy.clone();
+    let (sender, jobs) = mpsc::channel::<(Config, PathBuf)>();
+    std::thread::spawn(move || {
+        for (config, path) in jobs {
+            let name = files::file_name(&path);
+            let notify = |event| {
+                let _ = proxy.send_event(UserEvent::Upload(event));
+            };
+            let progress = |percent| {
+                notify(files::Event::Progress { name: name.clone(), sending: true, percent });
+            };
+            let result =
+                files::Relay::new(&config).and_then(|relay| relay.send_file(&path, &progress));
+            notify(match result {
+                Ok(bytes) => files::Event::Sent { name, bytes },
+                Err(error) => {
+                    files::Event::Failed { name, sending: true, reason: format!("{error:#}") }
+                }
+            });
+        }
+    });
+    sender
 }
 
 fn forward_tray_events(proxy: &EventLoopProxy<UserEvent>) {
@@ -330,6 +417,10 @@ impl App {
 
     fn stop_sync(&mut self) {
         self.generation += 1;
+        // 接收会随同步一起中止，之后重新开始。
+        if self.transfer.as_ref().is_some_and(|transfer| !transfer.sending) {
+            self.transfer = None;
+        }
         if let Some(stop) = self.stop.take() {
             stop.store(true, Ordering::Relaxed);
         }
@@ -342,13 +433,69 @@ impl App {
             sync::Event::Connecting => self.status = Status::Connecting,
             sync::Event::Connected => self.status = Status::Connected,
             sync::Event::Waiting { reason } => self.status = Status::Waiting(reason),
-            sync::Event::Sent { bytes } => self.last = Some(Activity::now(bytes, None)),
-            sync::Event::Received { bytes, device } => {
-                let device = device.chars().take(MAX_DEVICE_NAME).collect();
-                self.last = Some(Activity::now(bytes, Some(device)));
+            sync::Event::Sent { bytes, image } => {
+                self.last = Some(Activity::now(image_label(image), bytes as u64, None));
+            }
+            sync::Event::Received { bytes, image, device } => {
+                self.last = Some(Activity::now(image_label(image), bytes as u64, Some(device)));
+            }
+            sync::Event::File(event) => return self.file_event(event),
+        }
+        self.refresh();
+    }
+
+    // ---- 文件 ----
+
+    fn send_queued(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
+        let paths = explorer::take_queued();
+        if paths.is_empty() {
+            return;
+        }
+        let Some(config) = &self.config else {
+            self.balloon("文件未发送", "这台电脑尚未配对", true);
+            return self.show(target);
+        };
+        for path in paths {
+            if path.metadata().is_ok_and(|info| info.len() > LARGE_FILE) {
+                self.balloon("正在发送", &files::file_name(&path), false);
+            }
+            let _ = self.uploads.send((config.clone(), path));
+        }
+    }
+
+    fn file_event(&mut self, event: files::Event) {
+        if !matches!(event, files::Event::Progress { .. }) {
+            self.transfer = None;
+        }
+        match event {
+            files::Event::Progress { name, sending, percent } => {
+                self.transfer = Some(Transfer { name, sending, percent });
+            }
+            files::Event::Sent { name, bytes } => {
+                log(format!("发送文件（{bytes} 字节）"));
+                self.balloon("文件已发送", &name, false);
+                self.last = Some(Activity::now(Some(name), bytes, None));
+            }
+            files::Event::Received { path, bytes, device } => {
+                let name = files::file_name(&path);
+                self.balloon(&format!("收到来自 {device} 的文件"), &name, false);
+                self.last = Some(Activity::now(Some(name), bytes, Some(device)));
+            }
+            files::Event::Failed { name, sending, reason } => {
+                if sending {
+                    log(format!("未发送文件：{reason}"));
+                }
+                let title = if sending { "文件未发送" } else { "文件未能接收" };
+                self.balloon(title, &format!("{name}：{reason}"), true);
             }
         }
         self.refresh();
+    }
+
+    fn balloon(&self, title: &str, text: &str, warning: bool) {
+        if let Some(tray) = &self.tray {
+            balloon::show(tray.icon.window_handle().cast(), title, text, warning);
+        }
     }
 
     // ---- 托盘与窗口 ----
@@ -361,7 +508,15 @@ impl App {
                 let _ = tray.icon.set_icon(Some(image));
             }
             let title = self.status.title();
-            let _ = tray.icon.set_tooltip(Some(format!("ClipSync：{title}")));
+            let tooltip = match &self.transfer {
+                None => format!("ClipSync：{title}"),
+                Some(transfer) => {
+                    let action = if transfer.sending { "发送" } else { "接收" };
+                    let name: String = transfer.name.chars().take(60).collect();
+                    format!("ClipSync：正在{action} {name}（{}%）", transfer.percent)
+                }
+            };
+            let _ = tray.icon.set_tooltip(Some(tooltip));
             tray.status.set_text(title);
             tray.pause.set_enabled(self.config.is_some());
             tray.pause.set_checked(self.config.as_ref().is_some_and(|config| config.paused));
@@ -379,8 +534,14 @@ impl App {
                     device: config.map_or("", |c| &c.device),
                     send: config.is_some_and(|c| c.send),
                     receive: config.is_some_and(|c| c.receive),
+                    images: config.is_some_and(|c| c.images),
                     autostart: self.autostart,
+                    menu: self.menu,
+                    folder: config
+                        .and_then(|c| c.folder().ok())
+                        .map_or_else(String::new, |folder| folder.display().to_string()),
                     last: self.last.as_ref(),
+                    transfer: self.transfer.as_ref(),
                     version: env!("CARGO_PKG_VERSION"),
                 }],
             );
@@ -407,9 +568,15 @@ impl App {
     }
 
     fn open_settings(&mut self, target: &EventLoopWindowTarget<UserEvent>) -> Result<SettingsWindow> {
+        // 屏幕较矮时缩短窗口，页面内可以滚动。
+        let mut size = WINDOW_SIZE;
+        if let Some(monitor) = target.primary_monitor() {
+            let available = monitor.size().to_logical::<f64>(monitor.scale_factor()).height;
+            size.height = size.height.min(available - 100.0);
+        }
         let window = WindowBuilder::new()
             .with_title("ClipSync")
-            .with_inner_size(WINDOW_SIZE)
+            .with_inner_size(size)
             .with_resizable(false)
             .with_maximizable(false)
             .with_visible(false)
@@ -493,10 +660,10 @@ impl App {
                 }
             }
             Command::Create { server } => {
-                self.adopt(Config::generate(&server)?)?;
+                self.join(Config::generate(&server)?)?;
                 self.share()?;
             }
-            Command::Pair { link } => self.adopt(Config::from_link(&link)?)?,
+            Command::Pair { link } => self.join(Config::from_link(&link)?)?,
             Command::Unpair => {
                 self.stop_sync();
                 std::fs::remove_file(config_path()?).context("无法删除配置")?;
@@ -507,6 +674,7 @@ impl App {
             Command::Set { name, value } => match name.as_str() {
                 "send" => self.change(|config| config.send = value)?,
                 "receive" => self.change(|config| config.receive = value)?,
+                "images" => self.change(|config| config.images = value)?,
                 "paused" => self.change(|config| config.paused = value)?,
                 "autostart" => {
                     if value {
@@ -515,6 +683,15 @@ impl App {
                         autostart::uninstall()?;
                     }
                     self.autostart = autostart::is_enabled();
+                    self.refresh();
+                }
+                "menu" => {
+                    if value {
+                        explorer::enable_menu()?;
+                    } else {
+                        explorer::disable_menu()?;
+                    }
+                    self.menu = explorer::is_menu_enabled();
                     self.refresh();
                 }
                 _ => bail!("未知设置 {name}"),
@@ -535,6 +712,26 @@ impl App {
             Command::OpenLog => {
                 autostart::command("explorer").arg(config_dir()?.join("clipsync.log")).spawn()?;
             }
+            Command::OpenFolder => {
+                let folder = self.paired()?.folder()?;
+                std::fs::create_dir_all(&folder).context("无法创建文件夹")?;
+                autostart::command("explorer").arg(folder).spawn()?;
+            }
+            Command::ChooseFolder => {
+                let current = self.paired()?.folder()?;
+                let proxy = self.proxy.clone();
+                // 对话框会一直等到用户操作完，放在单独的线程中，不影响主线程。
+                std::thread::spawn(move || {
+                    let dialog = rfd::FileDialog::new().set_title("选择收到的文件存放的位置");
+                    let dialog = match current.ancestors().find(|folder| folder.is_dir()) {
+                        Some(folder) => dialog.set_directory(folder),
+                        None => dialog,
+                    };
+                    if let Some(folder) = dialog.pick_folder() {
+                        let _ = proxy.send_event(UserEvent::Folder(folder));
+                    }
+                });
+            }
         }
         Ok(())
     }
@@ -543,7 +740,15 @@ impl App {
         self.config.as_ref().ok_or_else(|| anyhow!("尚未配对"))
     }
 
-    /// 启用新的配对。
+    /// 首次配对，并加入文件右键菜单；之后可以在设置中关闭。
+    fn join(&mut self, config: Config) -> Result<()> {
+        self.adopt(config)?;
+        explorer::enable_menu()?;
+        self.menu = explorer::is_menu_enabled();
+        self.refresh();
+        Ok(())
+    }
+
     fn adopt(&mut self, config: Config) -> Result<()> {
         config.save()?;
         self.config = Some(config);
@@ -608,10 +813,14 @@ impl<T: Serialize> JsonArgument for T {
 }
 
 impl Activity {
-    fn now(bytes: usize, device: Option<String>) -> Self {
-        let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-        Self { bytes, device, at }
+    fn now(item: Option<String>, bytes: u64, device: Option<String>) -> Self {
+        let device = device.map(|name| name.chars().take(MAX_DEVICE_NAME).collect());
+        Self { item, bytes, device, at: now_ms() }
     }
+}
+
+fn image_label(image: bool) -> Option<String> {
+    image.then(|| "图片".to_string())
 }
 
 /// 显示错误对话框；用于设置窗口本身无法使用的情况。

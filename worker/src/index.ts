@@ -3,6 +3,7 @@ import { DurableObject } from "cloudflare:workers";
 export interface Env {
   ROOMS: DurableObjectNamespace<Room>;
   CLIP_TTL_SECONDS?: string;
+  FILE_TTL_SECONDS?: string;
   /** 可选：逗号分隔的房间 ID。设置后只有这些房间可以使用本中转。 */
   ALLOWED_ROOMS?: string;
 }
@@ -19,17 +20,38 @@ interface StoredClip {
   expires: number;
 }
 
+/** 文件名、大小等信息也是密文；中转只知道类别、块数和总字节数。 */
+interface FileInfo {
+  t: "file" | "image";
+  n: string;
+  c: string;
+  chunks: number;
+}
+
+type FileRow = { id: string; t: string; n: string; c: string };
+
 const MAX_FRAME = 1_000_000;
 const MAX_DEVICES = 32;
 const DEFAULT_TTL_SECONDS = 3600;
+
+/** 与客户端一致：每块明文 1 MiB，另加 12 字节 nonce 和 16 字节校验值。 */
+const MAX_CHUNK = 1024 * 1024 + 28;
+/** 单个文件最多 100 MB，即 Cloudflare 免费和 Pro 套餐的请求体上限。 */
+const MAX_CHUNKS = Math.ceil(100_000_000 / (1024 * 1024));
+const MAX_INFO = 16_384;
+/** 每个房间暂存的文件总量。免费套餐中一个 Durable Object 最多存 1 GB。 */
+const ROOM_QUOTA = 500_000_000;
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const path = new URL(request.url).pathname;
     if (path === "/") return new Response("clipsync relay ok\n");
-    if (path !== "/ws") return new Response("not found\n", { status: 404 });
-    if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
-      return new Response("expected websocket\n", { status: 426 });
+    if (path === "/ws") {
+      if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+        return new Response("expected websocket\n", { status: 426 });
+      }
+    } else if (!path.startsWith("/files/")) {
+      return new Response("not found\n", { status: 404 });
     }
 
     const auth = request.headers.get("Authorization") ?? "";
@@ -52,9 +74,25 @@ export class Room extends DurableObject<Env> {
     super(ctx, env);
     // 心跳由运行时直接应答，不会唤醒休眠中的对象。
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+    this.createTables();
   }
 
-  async fetch(_request: Request): Promise<Response> {
+  private createTables(): void {
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS files (
+        id TEXT PRIMARY KEY, t TEXT, n TEXT, c TEXT,
+        ready INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0, expires INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS chunks (file TEXT, idx INTEGER, data BLOB, PRIMARY KEY (file, idx));
+    `);
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const path = new URL(request.url).pathname;
+    return path === "/ws" ? this.connect() : this.file(request, path);
+  }
+
+  private async connect(): Promise<Response> {
     if (this.ctx.getWebSockets().length >= MAX_DEVICES) {
       return new Response("too many devices\n", { status: 429 });
     }
@@ -64,9 +102,15 @@ export class Room extends DurableObject<Env> {
     const client = pair[0];
     const server = pair[1];
     this.ctx.acceptWebSocket(server);
-    if (latest && latest.expires > Date.now()) {
+    const now = Date.now();
+    if (latest && latest.expires > now) {
       server.send(JSON.stringify({ ...latest.clip, replay: true }));
     }
+    const files = this.ctx.storage.sql.exec<FileRow>(
+      "SELECT id, t, n, c FROM files WHERE ready = 1 AND expires > ? ORDER BY expires",
+      now,
+    );
+    for (const file of files) server.send(JSON.stringify({ ...file, replay: true }));
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -80,19 +124,23 @@ export class Room extends DurableObject<Env> {
     if (ttl > 0) {
       const expires = Date.now() + ttl * 1000;
       await this.ctx.storage.put<StoredClip>("latest", { clip, expires });
-      await this.ctx.storage.setAlarm(expires);
+      await this.cleanUpAt(expires);
     }
 
-    const frame = JSON.stringify(clip);
+    this.broadcast(clip, ws);
+    ws.send(JSON.stringify({ t: "ack", id: clip.id }));
+  }
+
+  private broadcast(frame: object, except?: WebSocket): void {
+    const text = JSON.stringify(frame);
     for (const peer of this.ctx.getWebSockets()) {
-      if (peer === ws) continue;
+      if (peer === except) continue;
       try {
-        peer.send(frame);
+        peer.send(text);
       } catch {
         // 对端正在断开；它重连后会通过 replay 补收。
       }
     }
-    ws.send(JSON.stringify({ t: "ack", id: clip.id }));
   }
 
   async webSocketClose(ws: WebSocket, code: number): Promise<void> {
@@ -103,25 +151,200 @@ export class Room extends DurableObject<Env> {
     }
   }
 
+  // ---- 文件 ----
+
+  /**
+   * PUT  /files/<id>/<序号>  上传一块
+   * POST /files/<id>         全部传完后登记，并通知其他设备
+   * GET  /files/<id>/<序号>  下载一块
+   */
+  private async file(request: Request, path: string): Promise<Response> {
+    const match = /^\/files\/([0-9a-f]{32})(?:\/(\d{1,3}))?$/.exec(path);
+    if (!match) return new Response("not found\n", { status: 404 });
+    const id = match[1]!;
+    const ttl = ttlSeconds(this.env.FILE_TTL_SECONDS);
+    if (ttl === 0) return new Response("file transfer is disabled\n", { status: 403 });
+
+    if (match[2] === undefined) {
+      if (request.method !== "POST") return new Response("method not allowed\n", { status: 405 });
+      return this.finishFile(request, id, ttl);
+    }
+    const index = Number(match[2]);
+    if (index >= MAX_CHUNKS) return new Response("file too big\n", { status: 413 });
+    if (request.method === "GET") return this.readChunk(id, index);
+    if (request.method === "PUT") return this.writeChunk(request, id, index, ttl);
+    return new Response("method not allowed\n", { status: 405 });
+  }
+
+  private readChunk(id: string, index: number): Response {
+    const [row] = this.ctx.storage.sql
+      .exec<{ data: ArrayBuffer }>(
+        `SELECT data FROM chunks JOIN files ON files.id = chunks.file
+         WHERE file = ? AND idx = ? AND ready = 1 AND expires > ?`,
+        id,
+        index,
+        Date.now(),
+      )
+      .toArray();
+    if (!row) return new Response("not found\n", { status: 404 });
+    return new Response(row.data, { headers: { "Content-Type": "application/octet-stream" } });
+  }
+
+  private async writeChunk(request: Request, id: string, index: number, ttl: number): Promise<Response> {
+    const data = await readBody(request, MAX_CHUNK);
+    if (data instanceof Response) return data;
+
+    const sql = this.ctx.storage.sql;
+    const expires = Date.now() + ttl * 1000;
+    const [file] = sql.exec<{ ready: number }>("SELECT ready FROM files WHERE id = ?", id).toArray();
+    if (file?.ready) return new Response("already complete\n", { status: 409 });
+    const [old] = sql
+      .exec<{ size: number }>("SELECT LENGTH(data) AS size FROM chunks WHERE file = ? AND idx = ?", id, index)
+      .toArray();
+    const added = data.byteLength - (old?.size ?? 0);
+    this.makeRoom(id, added);
+    sql.exec(
+      `INSERT INTO files (id, bytes, expires) VALUES (?1, ?2, ?3)
+       ON CONFLICT (id) DO UPDATE SET bytes = bytes + ?2, expires = ?3`,
+      id,
+      added,
+      expires,
+    );
+    sql.exec("INSERT OR REPLACE INTO chunks (file, idx, data) VALUES (?, ?, ?)", id, index, data);
+    await this.cleanUpAt(expires);
+    return new Response(null, { status: 204 });
+  }
+
+  private async finishFile(request: Request, id: string, ttl: number): Promise<Response> {
+    const body = await readBody(request, MAX_INFO);
+    if (body instanceof Response) return body;
+    const info = parseFileInfo(new TextDecoder().decode(body));
+    if (!info) return new Response("invalid file info\n", { status: 400 });
+
+    const sql = this.ctx.storage.sql;
+    const [file] = sql.exec<{ ready: number }>("SELECT ready FROM files WHERE id = ?", id).toArray();
+    // 客户端没收到上次的应答而重试；已经通知过，不必重复。
+    if (file?.ready) return new Response(null, { status: 204 });
+    const { count, last } = sql
+      .exec<{ count: number; last: number | null }>(
+        "SELECT COUNT(*) AS count, MAX(idx) AS last FROM chunks WHERE file = ?",
+        id,
+      )
+      .one();
+    if (count !== info.chunks || (last ?? -1) !== info.chunks - 1) {
+      return new Response("missing chunks\n", { status: 409 });
+    }
+
+    const { t, n, c } = info;
+    const expires = Date.now() + ttl * 1000;
+    if (t === "image") {
+      // 剪贴板只需要最新的一张图片。
+      const old = sql.exec<{ id: string }>("SELECT id FROM files WHERE ready = 1 AND t = 'image'").toArray();
+      for (const row of old) this.deleteFile(row.id);
+    }
+    sql.exec(
+      `INSERT INTO files (id, t, n, c, ready, expires) VALUES (?1, ?2, ?3, ?4, 1, ?5)
+       ON CONFLICT (id) DO UPDATE SET t = ?2, n = ?3, c = ?4, ready = 1, expires = ?5`,
+      id,
+      t,
+      n,
+      c,
+      expires,
+    );
+    await this.cleanUpAt(expires);
+    this.broadcast({ t, id, n, c });
+    return new Response(null, { status: 204 });
+  }
+
+  /** 超出配额时，从最早的文件开始删除。 */
+  private makeRoom(id: string, added: number): void {
+    const others = this.ctx.storage.sql
+      .exec<{ id: string; bytes: number }>("SELECT id, bytes FROM files ORDER BY expires")
+      .toArray();
+    let total = added + others.reduce((sum, file) => sum + file.bytes, 0);
+    for (const file of others) {
+      if (total <= ROOM_QUOTA) return;
+      if (file.id === id) continue;
+      this.deleteFile(file.id);
+      total -= file.bytes;
+    }
+  }
+
+  private deleteFile(id: string): void {
+    this.ctx.storage.sql.exec("DELETE FROM chunks WHERE file = ?", id);
+    this.ctx.storage.sql.exec("DELETE FROM files WHERE id = ?", id);
+  }
+
+  // ---- 过期清理 ----
+
+  /** 已有更早的闹钟时不必改动：它触发后会为剩下的内容重新安排。 */
+  private async cleanUpAt(time: number): Promise<void> {
+    const alarm = await this.ctx.storage.getAlarm();
+    if (alarm === null || alarm > time) await this.ctx.storage.setAlarm(time);
+  }
+
   async alarm(): Promise<void> {
-    await this.ctx.storage.deleteAll();
+    const now = Date.now();
+    const sql = this.ctx.storage.sql;
+    const expired = sql.exec<{ id: string }>("SELECT id FROM files WHERE expires <= ?", now).toArray();
+    for (const file of expired) this.deleteFile(file.id);
+    let latest = await this.ctx.storage.get<StoredClip>("latest");
+    if (latest && latest.expires <= now) {
+      await this.ctx.storage.delete("latest");
+      latest = undefined;
+    }
+
+    const { next } = sql.exec<{ next: number | null }>("SELECT MIN(expires) AS next FROM files").one();
+    const times = [next, latest?.expires].filter((time) => typeof time === "number");
+    if (times.length > 0) {
+      await this.ctx.storage.setAlarm(Math.min(...times));
+    } else {
+      // 全部清空后不再占用存储。
+      await this.ctx.storage.deleteAll();
+      this.createTables();
+    }
   }
 }
 
-export function parseClip(message: string): Clip | null {
-  let value: unknown;
+/** 读取请求体；超过上限时返回错误响应。 */
+async function readBody(request: Request, limit: number): Promise<ArrayBuffer | Response> {
+  const length = Number(request.headers.get("Content-Length") ?? NaN);
+  if (!Number.isInteger(length)) return new Response("length required\n", { status: 411 });
+  if (length > limit) return new Response("too big\n", { status: 413 });
+  const body = await request.arrayBuffer();
+  return body.byteLength > limit ? new Response("too big\n", { status: 413 }) : body;
+}
+
+function parseObject(text: string): Record<string, unknown> | null {
   try {
-    value = JSON.parse(message);
+    const value: unknown = JSON.parse(text);
+    return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : null;
   } catch {
     return null;
   }
-  if (typeof value !== "object" || value === null) return null;
-  const { t, id, n, c } = value as Record<string, unknown>;
+}
+
+const isNonce = (n: unknown): n is string => typeof n === "string" && /^[A-Za-z0-9_-]{16}$/.test(n);
+const isCiphertext = (c: unknown): c is string => typeof c === "string" && /^[A-Za-z0-9_-]+$/.test(c);
+
+export function parseClip(message: string): Clip | null {
+  const value = parseObject(message);
+  if (!value) return null;
+  const { t, id, n, c } = value;
   if (t !== "clip") return null;
   if (typeof id !== "string" || !/^[0-9a-f]{32}$/.test(id)) return null;
-  if (typeof n !== "string" || !/^[A-Za-z0-9_-]{16}$/.test(n)) return null;
-  if (typeof c !== "string" || !/^[A-Za-z0-9_-]+$/.test(c)) return null;
+  if (!isNonce(n) || !isCiphertext(c)) return null;
   return { t, id, n, c };
+}
+
+export function parseFileInfo(message: string): FileInfo | null {
+  const value = parseObject(message);
+  if (!value) return null;
+  const { t, n, c, chunks } = value;
+  if (t !== "file" && t !== "image") return null;
+  if (!isNonce(n) || !isCiphertext(c)) return null;
+  if (typeof chunks !== "number" || !Number.isInteger(chunks) || chunks < 0 || chunks > MAX_CHUNKS) return null;
+  return { t, n, c, chunks };
 }
 
 export function ttlSeconds(raw: string | undefined): number {
