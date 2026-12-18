@@ -1,0 +1,88 @@
+//! 登录时自动启动：Windows 用注册表 Run 键，Linux 用 XDG autostart。
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result};
+
+#[cfg(windows)]
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+/// 注册自动启动并立即在后台运行，返回所启动的程序路径。
+pub fn install() -> Result<PathBuf> {
+    let program = background_program()?;
+    register(&program)?;
+    let mut command = Command::new(&program);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // 独立进程组，关闭终端时不会被一并结束。
+        command.args(["run", "--background"]).process_group(0);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("无法启动 {}", program.display()))?;
+    Ok(program)
+}
+
+#[cfg(windows)]
+fn background_program() -> Result<PathBuf> {
+    let program = std::env::current_exe()?.with_file_name("clipsyncw.exe");
+    if !program.exists() {
+        anyhow::bail!("找不到 {}，它应与 clipsync.exe 放在同一目录", program.display());
+    }
+    Ok(program)
+}
+
+#[cfg(windows)]
+fn register(program: &Path) -> Result<()> {
+    let value = format!("\"{}\"", program.display());
+    let output = Command::new("reg")
+        .args(["add", RUN_KEY, "/v", "ClipSync", "/t", "REG_SZ", "/d", &value, "/f"])
+        .output()?;
+    if !output.status.success() {
+        anyhow::bail!("写入注册表失败：{}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn uninstall() -> Result<()> {
+    // 键值不存在时 reg 也会报错，可以忽略。
+    Command::new("reg").args(["delete", RUN_KEY, "/v", "ClipSync", "/f"]).output()?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn background_program() -> Result<PathBuf> {
+    Ok(std::env::current_exe()?)
+}
+
+#[cfg(not(windows))]
+fn desktop_file() -> Result<PathBuf> {
+    Ok(crate::config::user_config_base()?.join("autostart").join("clipsync.desktop"))
+}
+
+#[cfg(not(windows))]
+fn register(program: &Path) -> Result<()> {
+    let path = desktop_file()?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let entry = format!(
+        "[Desktop Entry]\nType=Application\nName=ClipSync\nComment=剪贴板同步\nExec=\"{}\" run --background\nNoDisplay=true\n",
+        program.display()
+    );
+    std::fs::write(&path, entry).with_context(|| format!("无法写入 {}", path.display()))
+}
+
+#[cfg(not(windows))]
+pub fn uninstall() -> Result<()> {
+    match std::fs::remove_file(desktop_file()?) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
+}

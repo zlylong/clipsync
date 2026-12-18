@@ -1,0 +1,151 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  WRANGLER_SEND_METRICS: "false"
+
+jobs:
+  worker:
+    name: Worker
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: worker
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --no-fund --no-audit
+      - run: npm run typecheck
+      - name: Test against wrangler dev
+        run: |
+          npx wrangler dev --port 8787 > wrangler.log 2>&1 &
+          timeout 90 bash -c 'until curl -sf http://127.0.0.1:8787/ > /dev/null; do sleep 1; done' \
+            || { cat wrangler.log; exit 1; }
+          npm test || { cat wrangler.log; exit 1; }
+
+  client:
+    name: Client (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 用较旧的 Ubuntu 构建，以兼容更多发行版的 glibc。
+          - { name: linux-x64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, native: true }
+          - { name: linux-arm64, os: ubuntu-22.04, target: aarch64-unknown-linux-gnu, native: false }
+          - { name: windows-x64, os: windows-latest, target: x86_64-pc-windows-msvc, native: true }
+    defaults:
+      run:
+        shell: bash
+        working-directory: client
+    env:
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+          rustup default stable
+      - name: Install cross compiler
+        if: matrix.name == 'linux-arm64'
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: Test
+        if: matrix.native
+        run: cargo test --target ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          mkdir -p ../dist
+          out=target/${{ matrix.target }}/release
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a ../dist/clipsync-${{ matrix.name }}.zip ./$out/clipsync.exe ./$out/clipsyncw.exe
+          else
+            tar -czf ../dist/clipsync-${{ matrix.name }}.tar.gz -C $out clipsync
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clipsync-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  e2e:
+    name: End to end
+    needs: client
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: clipsync-linux-x64
+          path: dist
+      - run: sudo apt-get update && sudo apt-get install -y xvfb xclip
+      - run: npm install --no-fund --no-audit
+        working-directory: worker
+      - run: tar -xzf dist/clipsync-linux-x64.tar.gz -C dist
+      - run: bash scripts/e2e.sh "$PWD/dist/clipsync"
+
+  android:
+    name: Android
+    runs-on: ubuntu-latest
+    env:
+      KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+      - run: gradle -p android :app:testDebugUnitTest
+      - name: Build APK
+        run: |
+          mkdir -p dist
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.p12"
+            echo "$KEYSTORE_BASE64" | base64 -d > "$ANDROID_KEYSTORE_PATH"
+            gradle -p android :app:assembleRelease
+            cp android/app/build/outputs/apk/release/app-release.apk dist/clipsync-android.apk
+          else
+            echo "::notice::未配置签名密钥，构建 debug 包；每次构建的签名不同，升级前需先卸载旧版。"
+            gradle -p android :app:assembleDebug
+            cp android/app/build/outputs/apk/debug/app-debug.apk dist/clipsync-android-debug.apk
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clipsync-android
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [worker, client, e2e, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

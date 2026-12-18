@@ -1,0 +1,16 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // 用 Workers Builds 连接 Git 仓库时，控制台里的 Worker 名称必须与这里一致。
+  "name": "clipsync-relay",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-09-01",
+  "durable_objects": {
+    "bindings": [{ "name": "ROOMS", "class_name": "Room" }]
+  },
+  // 免费套餐只支持 SQLite 存储的 Durable Object。
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }],
+  "vars": {
+    // 最近一条（密文）保留多久，供刚上线的设备补收；设为 "0" 则完全不保存。
+    "CLIP_TTL_SECONDS": "3600"
+  }
+}

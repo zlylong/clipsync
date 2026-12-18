@@ -1,0 +1,81 @@
+// 针对真实的 `wrangler dev` 做集成测试。先启动 npm run dev，再执行 npm test。
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { test } from "node:test";
+import WebSocket from "ws";
+
+const BASE = process.env.RELAY_URL ?? "http://127.0.0.1:8787";
+const WS = BASE.replace(/^http/, "ws") + "/ws";
+const newToken = () => randomBytes(32).toString("base64url");
+const newClip = () => ({
+  t: "clip",
+  id: randomBytes(16).toString("hex"),
+  n: randomBytes(12).toString("base64url"),
+  c: randomBytes(64).toString("base64url"),
+});
+
+/** 打开连接，并把收到的帧排队，避免漏掉紧跟握手而来的消息。 */
+async function open(token) {
+  const ws = new WebSocket(WS, { headers: { Authorization: `Bearer ${token}` } });
+  const queue = [];
+  const waiters = [];
+  ws.on("message", (data) => {
+    const text = data.toString();
+    const waiter = waiters.shift();
+    if (waiter) waiter(text);
+    else queue.push(text);
+  });
+  await new Promise((resolve, reject) => {
+    ws.once("open", resolve);
+    ws.once("error", reject);
+  });
+  const next = () =>
+    new Promise((resolve, reject) => {
+      if (queue.length) return resolve(queue.shift());
+      const timer = setTimeout(() => reject(new Error("timed out waiting for a frame")), 5000);
+      waiters.push((text) => {
+        clearTimeout(timer);
+        resolve(text);
+      });
+    });
+  return { ws, next, send: (value) => ws.send(typeof value === "string" ? value : JSON.stringify(value)) };
+}
+
+test("health check", async () => {
+  assert.equal((await fetch(BASE)).status, 200);
+});
+
+test("rejects a connection without a valid token", async () => {
+  await assert.rejects(open("short"), /401/);
+});
+
+test("forwards to peers, acks the sender and replays to late joiners", async () => {
+  const token = newToken();
+  const a = await open(token);
+  const b = await open(token);
+  const clip = newClip();
+  a.send(clip);
+  assert.deepEqual(JSON.parse(await a.next()), { t: "ack", id: clip.id });
+  assert.deepEqual(JSON.parse(await b.next()), clip);
+  const c = await open(token);
+  assert.deepEqual(JSON.parse(await c.next()), { ...clip, replay: true });
+  for (const peer of [a, b, c]) peer.ws.terminate();
+});
+
+test("keeps rooms separate", async () => {
+  const a = await open(newToken());
+  const b = await open(newToken());
+  a.send(newClip());
+  await a.next();
+  b.send("ping");
+  assert.equal(await b.next(), "pong"); // 若发生串房，这里会先收到 clip
+  a.ws.terminate();
+  b.ws.terminate();
+});
+
+test("closes on malformed frames", async () => {
+  const a = await open(newToken());
+  const closed = new Promise((resolve) => a.ws.once("close", resolve));
+  a.send({ t: "clip", id: "nope" });
+  assert.equal(await closed, 1008);
+});

@@ -1,0 +1,36 @@
+name: Deploy Worker
+
+# 备选的部署方式。若已在 Cloudflare 控制台连接了 Git 仓库（Workers Builds），不需要启用它。
+# 启用：把仓库变量 DEPLOY_WITH_ACTIONS 设为 true，并添加下面两个 secret。
+
+on:
+  push:
+    branches: [main]
+    paths: ["worker/**", ".github/workflows/deploy-worker.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-worker
+
+jobs:
+  deploy:
+    if: vars.DEPLOY_WITH_ACTIONS == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: worker
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --no-fund --no-audit
+      - run: npm run typecheck
+      - run: npx wrangler deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_SEND_METRICS: "false"

@@ -1,0 +1,13 @@
+node_modules/
+.wrangler/
+.dev.vars
+target/
+.gradle/
+build/
+local.properties
+.idea/
+*.apk
+*.jks
+*.p12
+*.keystore
+*.log

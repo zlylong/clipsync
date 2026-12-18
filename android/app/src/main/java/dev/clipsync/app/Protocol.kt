@@ -1,0 +1,81 @@
+package dev.clipsync.app
+
+import java.security.SecureRandom
+import java.util.Base64
+import javax.crypto.Cipher
+import javax.crypto.Mac
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+/** 与 Worker 的 MAX_FRAME 一致。 */
+const val MAX_FRAME = 1_000_000
+
+/** 加密部分，必须与 Rust 端的 protocol.rs 保持一致；两边的单元测试使用同一组向量。 */
+class Keys(key: ByteArray) {
+    /** 连接中转时使用的令牌；无法由它反推出加密密钥。 */
+    val auth: String
+    private val enc: SecretKeySpec
+
+    init {
+        require(key.size == 32)
+        val prk = hmac("clipsync/v1".toByteArray(), key)
+        auth = encode(expand(prk, "auth"))
+        enc = SecretKeySpec(expand(prk, "enc"), "AES")
+    }
+
+    fun encrypt(id: String, nonce: ByteArray, plain: ByteArray): ByteArray =
+        cipher(Cipher.ENCRYPT_MODE, id, nonce).doFinal(plain)
+
+    /** 内容被篡改或密钥不符时抛出 GeneralSecurityException。 */
+    fun decrypt(id: String, nonce: ByteArray, sealed: ByteArray): ByteArray =
+        cipher(Cipher.DECRYPT_MODE, id, nonce).doFinal(sealed)
+
+    private fun cipher(mode: Int, id: String, nonce: ByteArray): Cipher =
+        Cipher.getInstance("AES/GCM/NoPadding").apply {
+            init(mode, enc, GCMParameterSpec(128, nonce))
+            updateAAD(id.toByteArray())
+        }
+
+    companion object {
+        fun encode(bytes: ByteArray): String =
+            Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+
+        /** 输入不是合法的 base64url 时抛出 IllegalArgumentException。 */
+        fun decode(text: String): ByteArray = Base64.getUrlDecoder().decode(text)
+
+        fun random(size: Int): ByteArray = ByteArray(size).also { SecureRandom().nextBytes(it) }
+
+        private fun hmac(key: ByteArray, data: ByteArray): ByteArray =
+            Mac.getInstance("HmacSHA256").run {
+                init(SecretKeySpec(key, "HmacSHA256"))
+                doFinal(data)
+            }
+
+        /** HKDF-Expand。只需 32 字节输出，所以一轮就够。 */
+        private fun expand(prk: ByteArray, info: String): ByteArray =
+            hmac(prk, info.toByteArray() + 1.toByte())
+    }
+}
+
+data class Pairing(val server: String, val key: String) {
+    companion object {
+        private val SERVER = Regex("https://[A-Za-z0-9.-]+(:[0-9]{1,5})?")
+
+        /** 解析 clipsync://pair?key=…&server=…，无效时返回 null。 */
+        fun parse(link: String): Pairing? {
+            val text = link.trim()
+            if (!text.startsWith("clipsync://pair?")) return null
+            val fields = text.substringAfter('?').split('&').associate {
+                it.substringBefore('=') to it.substringAfter('=', "")
+            }
+            val server = fields["server"]?.takeIf { SERVER.matches(it) } ?: return null
+            val key = fields["key"] ?: return null
+            val size = try {
+                Keys.decode(key).size
+            } catch (_: IllegalArgumentException) {
+                return null
+            }
+            return if (size == 32) Pairing(server, key) else null
+        }
+    }
+}

@@ -1,0 +1,153 @@
+# ClipSync
+
+在 Linux、Windows 和 Android 之间同步剪贴板文本。用你自己的 Cloudflare Worker 中转，内容端到端加密，推送到 Git 即可自动部署。
+
+```
+Linux (Rust) ──┐
+Windows (Rust) ─┼── WebSocket（密文）── Cloudflare Worker + Durable Object
+Android (Kotlin)┘
+```
+
+| 目录 | 内容 |
+| --- | --- |
+| `worker/` | 中转服务（TypeScript） |
+| `client/` | Linux 和 Windows 客户端（Rust，同一套代码） |
+| `android/` | Android 应用（Kotlin，Android 8.0 以上） |
+| `scripts/e2e.sh` | 多端联调测试，CI 会自动执行 |
+
+## 1. 部署 Worker
+
+先把本项目推送到你的 GitHub 仓库，然后二选一。
+
+### 方式 A：在 Cloudflare 控制台连接 Git（推荐）
+
+1. 打开 Cloudflare 控制台的 **Workers & Pages**，选择创建，再选择导入 Git 仓库，选中本仓库。
+2. Worker 名称填 `clipsync-relay`，必须与 `worker/wrangler.jsonc` 中的 `name` 一致。
+3. 根目录（Root directory）填 `worker`，构建命令留空，部署命令用 `npx wrangler deploy`。
+
+之后每次推送到 `main` 都会自动部署。
+
+### 方式 B：用 GitHub Actions 部署
+
+在仓库的 **Settings → Secrets and variables → Actions** 中添加：
+
+- Variable：`DEPLOY_WITH_ACTIONS` = `true`
+- Secret：`CLOUDFLARE_API_TOKEN`（用“Edit Cloudflare Workers”模板创建）
+- Secret：`CLOUDFLARE_ACCOUNT_ID`
+
+### 检查与域名
+
+打开 `https://clipsync-relay.<你的子域>.workers.dev/`，看到 `clipsync relay ok` 就说明部署成功。
+
+`workers.dev` 在中国大陆的网络中经常无法访问。遇到这种情况，请在 Worker 的 **Settings → Domains & Routes** 中绑定自己的域名，并在下文使用该域名。客户端不读取代理设置。
+
+## 2. 获取客户端
+
+推送到 `main` 后，在 GitHub Actions 的 **CI** 运行结果里下载：
+
+| 产物 | 适用 |
+| --- | --- |
+| `clipsync-linux-x64`、`clipsync-linux-arm64` | Linux |
+| `clipsync-windows-x64` | Windows（ARM 版 Windows 11 可通过系统自带的 x64 模拟运行） |
+| `clipsync-android` | Android APK |
+
+推送 `v0.1.0` 这样的标签，会自动创建包含以上文件的 GitHub Release。
+
+也可以自行编译客户端：`cd client && cargo build --release`，需要 Rust 1.89 以上。
+
+## 3. 配对
+
+在第一台电脑上生成密钥：
+
+```
+clipsync init https://clipsync-relay.<你的子域>.workers.dev
+clipsync install
+```
+
+`init` 会显示配对链接和二维码，`install` 会设置登录时自动启动并立即在后台运行。
+
+在其他电脑上（链接含有 `&`，必须加引号）：
+
+```
+clipsync pair "clipsync://pair?key=...&server=..."
+clipsync install
+```
+
+在手机上安装 APK，用相机扫描二维码并确认。如果相机不识别这种链接，就把链接粘贴到应用里，点“配对”。
+
+Windows 上请把 `clipsync.exe` 和 `clipsyncw.exe` 放在同一个固定目录，再执行 `install`。后者是没有窗口的后台版本。
+
+其他命令：`clipsync link` 再次显示链接，`clipsync run` 在前台运行以查看日志，`clipsync stop` 停止，`clipsync uninstall` 取消自动启动。后台日志在 `~/.config/clipsync/clipsync.log`（Windows 为 `%APPDATA%\clipsync\clipsync.log`），其中不含剪贴板内容。
+
+## Android 的限制
+
+**接收是自动的，发送需要点一下。** 从 Android 10 起，系统禁止后台应用读取剪贴板。复制后可以任选一种方式发送：
+
+- 通知里的“发送剪贴板”
+- 快捷设置里的“发送剪贴板”磁贴（需先手动添加）
+- 选中文字后，在弹出菜单里选“发送到我的设备”
+- 分享菜单里的 ClipSync
+
+另外请在应用里点“允许后台持续运行”，否则息屏后系统可能断开连接。部分厂商的系统还需要在设置中允许自启动。
+
+### 自动发送（实验性）
+
+用电脑上的 adb 授权后，应用可以在复制时自动发送：
+
+```
+adb shell pm grant dev.clipsync.app android.permission.READ_LOGS
+adb shell appops set dev.clipsync.app SYSTEM_ALERT_WINDOW allow
+adb shell am force-stop dev.clipsync.app
+```
+
+然后重新打开应用。它的原理是：通过系统日志得知剪贴板有变化，再短暂打开一个透明界面来读取。因此复制时当前应用会瞬间失去焦点，键盘可能收起。Android 13 以上还会询问是否允许访问设备日志。`READ_LOGS` 权限能看到所有应用的日志，不需要这项功能就不要授予。
+
+## Linux 的限制
+
+- X11，以及支持 data-control 协议的 Wayland 桌面（如 KDE Plasma、Sway、Hyprland）可以直接使用。
+- GNOME 的 Wayland 会话可能不提供该协议，这时会改走 XWayland，能否及时感知变化取决于桌面本身。若不正常，请改用 X11 会话。
+
+## 安全
+
+- 密钥是随机生成的 256 位数据，只存在于你的设备和配对链接中。**配对链接等同于密码。**
+- 内容用 AES-256-GCM 加密。加密密钥和连接令牌由 HKDF-SHA256 分别派生，Worker 只见到令牌和密文，无法解密。Cloudflare 仍能看到连接的 IP、时间和内容大小。
+- 为了让刚上线的设备补收，Worker 会把最近一条密文保留 1 小时。可在 `wrangler.jsonc` 中修改 `CLIP_TTL_SECONDS`，设为 `"0"` 则不保存。
+- 带有“不要记录”标记的内容不会自动发送（Windows 和 Android）。Linux 客户端无法识别这种标记，**从密码管理器复制的密码会被同步**。
+- 如果某台设备丢失，请在一台电脑上执行 `clipsync init <地址> --force` 生成新密钥，再重新配对所有设备。
+
+默认情况下，知道 Worker 地址的人都能用它中转自己的数据（看不到你的内容，但会占用你的额度）。要只允许自己使用，先执行 `clipsync room` 得到房间 ID，再到 `worker/` 目录执行：
+
+```
+npx wrangler secret put ALLOWED_ROOMS
+```
+
+多个房间 ID 用逗号分隔。更换密钥后需要同时更新这里。
+
+## 其他限制
+
+- 只同步文本，不支持图片和文件。单条内容加密后上限约 1 MB，相当于约 700 KB 文本。
+- 启动时已在剪贴板里的内容不会发送，只同步之后的变化。
+- 同一密钥最多同时连接 32 台设备。
+
+## APK 签名（可选，建议）
+
+不配置时，CI 构建的是 debug 包，每次签名不同，升级前必须先卸载旧版。要使用固定签名，请在 Linux 或 WSL 中生成一次证书：
+
+```
+openssl req -x509 -newkey rsa:3072 -sha256 -days 10000 -nodes -subj "/CN=ClipSync" -keyout key.pem -out cert.pem
+openssl pkcs12 -export -name clipsync -inkey key.pem -in cert.pem -out release.p12
+base64 -w0 release.p12
+```
+
+把最后一条命令的输出存为仓库的 Secret `ANDROID_KEYSTORE_BASE64`，把导出时设置的密码存为 `ANDROID_KEYSTORE_PASSWORD`。妥善备份 `release.p12`，然后删除 `key.pem`。
+
+## 开发
+
+```
+cd worker && npm install && npm run dev     # 本地中转，http://127.0.0.1:8787
+cd worker && npm test                       # 另开终端，对本地中转做集成测试
+cd client && cargo test
+bash scripts/e2e.sh "$PWD/client/target/release/clipsync"   # 需要 Xvfb 和 xclip
+```
+
+`client/src/protocol.rs` 和 `android/.../Protocol.kt` 实现同一套加密格式，修改时必须同步，两边的单元测试使用同一组向量。
