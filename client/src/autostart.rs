@@ -90,9 +90,50 @@ pub fn uninstall() -> Result<()> {
     Ok(())
 }
 
+/// 图形界面的文件名，与命令行程序放在同一目录。
 #[cfg(not(windows))]
-fn background_program() -> Result<PathBuf> {
-    Ok(std::env::current_exe()?)
+pub const GUI_PROGRAM: &str = "clipsync-gui";
+
+/// 自动启动的总是命令行程序，由它决定是否使用图形界面。
+#[cfg(not(windows))]
+pub fn background_program() -> Result<PathBuf> {
+    let program = std::env::current_exe()?;
+    if !is_gui(&program) {
+        return Ok(program);
+    }
+    let program = program.with_file_name("clipsync");
+    if !program.exists() {
+        anyhow::bail!("找不到 {}，它应与 {GUI_PROGRAM} 放在同一目录", program.display());
+    }
+    Ok(program)
+}
+
+#[cfg(not(windows))]
+pub fn is_gui(program: &Path) -> bool {
+    program.file_name().is_some_and(|name| name == GUI_PROGRAM)
+}
+
+/// 可用的图形界面程序；没有安装它或它所需的系统库时为 None。
+#[cfg(not(windows))]
+pub fn gui_program() -> Option<PathBuf> {
+    let program = std::env::current_exe().ok()?.with_file_name(GUI_PROGRAM);
+    let works = command(&program).arg("--version").output().is_ok_and(|o| o.status.success());
+    works.then_some(program)
+}
+
+/// 用图形界面取代当前进程；不可用时返回。
+#[cfg(not(windows))]
+pub fn switch_to_gui() {
+    use std::os::unix::process::CommandExt;
+    if let Some(program) = gui_program() {
+        let error = command(program).arg("--tray").exec();
+        crate::log::log(format!("无法启动图形界面：{error}"));
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_enabled() -> bool {
+    desktop_file().is_ok_and(|path| path.exists())
 }
 
 #[cfg(not(windows))]

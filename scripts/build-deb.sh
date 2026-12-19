@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# 把已编译的 clipsync 打包为 deb。
-# 用法：scripts/build-deb.sh <可执行文件> <amd64|arm64> <输出目录>
+# 把已编译的 clipsync 和 clipsync-gui 打包为 deb。图标由程序自己生成，所以要在能运行它们的系统上打包。
+# 用法：scripts/build-deb.sh <程序所在的文件夹> <amd64|arm64> <输出目录>
 set -euo pipefail
 
-binary=$1
+programs=("$1/clipsync" "$1/clipsync-gui")
 arch=$2
 out=$3
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -12,9 +12,10 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 # 程序实际用到的最高 glibc 版本，就是它能运行的最低要求。
-glibc=$(readelf -W --version-info "$binary" | grep -oE 'GLIBC_[0-9.]+' | sed 's/GLIBC_//' | sort -V | tail -1)
+glibc=$(readelf -W --version-info "${programs[@]}" | grep -oE 'GLIBC_[0-9.]+' | sed 's/GLIBC_//' | sort -V | tail -1)
 
-install -Dm755 "$binary" "$tmp/usr/bin/clipsync"
+install -Dm755 -t "$tmp/usr/bin" "${programs[@]}"
+"${programs[1]}" --desktop-files "$tmp/usr/share" /usr/bin/clipsync-gui
 install -Dm644 "$root/README.md" "$tmp/usr/share/doc/clipsync/README.md"
 mkdir "$tmp/DEBIAN"
 cat > "$tmp/DEBIAN/control" << EOF
@@ -23,8 +24,8 @@ Version: $version
 Architecture: $arch
 Maintainer: zlylong <16534456+zlylong@users.noreply.github.com>
 Installed-Size: $(du -sk "$tmp/usr" | cut -f1)
-Depends: libc6 (>= $glibc), libgcc-s1
-Recommends: libnotify-bin
+Depends: libc6 (>= $glibc), libgcc-s1, libgtk-3-0, libwebkit2gtk-4.1-0, libdbus-1-3
+Recommends: libnotify-bin, pkexec | policykit-1, xdg-utils
 Section: utils
 Priority: optional
 Homepage: https://github.com/zlylong/clipsync

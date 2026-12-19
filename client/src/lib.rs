@@ -3,21 +3,28 @@ pub mod autostart;
 mod balloon;
 pub mod clipboard;
 pub mod config;
+#[cfg(not(windows))]
+pub mod desktop;
 #[cfg(windows)]
 pub mod explorer;
 pub mod files;
-#[cfg(windows)]
 pub mod gui;
 pub mod icon;
 pub mod instance;
 pub mod log;
+#[cfg(not(windows))]
+pub mod nautilus;
+pub mod outbox;
 pub mod protocol;
 #[cfg(windows)]
+pub mod signal;
+#[cfg(not(windows))]
+#[path = "signal_linux.rs"]
 pub mod signal;
 pub mod sync;
 pub mod update;
 
-/// 收到文件时显示桌面通知。系统没有 notify-send 时忽略；Windows 由图形界面负责。
+/// 命令行版本收到文件时显示桌面通知。系统没有 notify-send 时忽略。
 pub fn desktop_notify(event: sync::Event) {
     if cfg!(windows) {
         return;
@@ -35,7 +42,8 @@ pub fn desktop_notify(event: sync::Event) {
 }
 
 fn notify_send(title: &str, body: &str) {
-    let _ = autostart::command("notify-send").args(["-a", "ClipSync", "--", title, body]).output();
+    let options = ["-a", "ClipSync", "-i", "clipsync", "--", title, body];
+    let _ = autostart::command("notify-send").args(options).output();
 }
 
 /// 命令行版本的同步：运行期间每天检查一次新版本。
@@ -51,8 +59,15 @@ pub fn run(config: &config::Config) -> anyhow::Result<()> {
     sync::run(config, &Default::default(), &desktop_notify)
 }
 
-/// 后台模式：日志写入配置目录，并取代已在运行的实例。
+/// 后台模式。Linux 上装有图形界面时由它运行，这样顶栏会有图标。
 pub fn run_background() -> anyhow::Result<()> {
+    #[cfg(not(windows))]
+    autostart::switch_to_gui();
+    run_without_gui()
+}
+
+/// 日志写入配置目录，并取代已在运行的实例。
+pub fn run_without_gui() -> anyhow::Result<()> {
     let config = config::Config::load()?;
     let _guard = instance::acquire(true)?;
     log::to_file(&config::config_dir()?.join("clipsync.log"))?;

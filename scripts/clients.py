@@ -26,7 +26,7 @@ FILES = {
 # 用较旧的 Ubuntu 构建，以兼容更多发行版的 glibc。
 BUILDS = [
     {"name": "linux-x64", "os": "ubuntu-22.04", "target": "x86_64-unknown-linux-gnu", "native": True, "deb": "amd64"},
-    {"name": "linux-arm64", "os": "ubuntu-22.04", "target": "aarch64-unknown-linux-gnu", "native": False, "deb": "arm64"},
+    {"name": "linux-arm64", "os": "ubuntu-22.04-arm", "target": "aarch64-unknown-linux-gnu", "native": True, "deb": "arm64"},
     {"name": "windows-x64", "os": "windows-latest", "target": "x86_64-pc-windows-msvc", "native": True},
     {"name": "windows-arm64", "os": "windows-latest", "target": "aarch64-pc-windows-msvc", "native": False},
 ]
@@ -35,7 +35,8 @@ PATHS = [
     (r"\.github/workflows/ci\.yml|scripts/clients\.py", {"worker", "linux", "windows", "android"}),
     (r"worker/", {"worker", "linux"}),
     (r"android/", {"android"}),
-    (r"client/(ui/|build\.rs|src/bin/|src/(gui|balloon|explorer|signal|icon)\.rs)", {"windows"}),
+    (r"client/(build|src/(balloon|explorer|signal))\.rs", {"windows"}),
+    (r"client/src/(desktop|nautilus|signal_linux)\.rs", {"linux"}),
     (r"client/", {"linux", "windows"}),
     (r"scripts/(build-deb|e2e)\.sh", {"linux"}),
     (r"scripts/update-test\.sh", {"linux", "windows"}),

@@ -1,4 +1,4 @@
-//! Windows 图形界面：托盘图标常驻，设置窗口按需创建，关闭后即释放。
+//! 图形界面：托盘图标（Ubuntu 上在顶栏）常驻，设置窗口按需创建，关闭后即释放。
 //!
 //! 同步在后台线程运行，所有界面操作都在主线程，通过 `UserEvent` 汇总到事件循环。
 
@@ -14,12 +14,19 @@ use serde::{Deserialize, Serialize};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
+#[cfg(not(windows))]
+use tao::platform::unix::WindowExtUnix;
+#[cfg(windows)]
 use tao::platform::windows::WindowExtWindows;
 use tao::window::{Window, WindowBuilder};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use wry::http::Request;
-use wry::{WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
+#[cfg(not(windows))]
+use wry::WebViewBuilderExtUnix;
+#[cfg(windows)]
+use wry::WebViewBuilderExtWindows;
+use wry::{WebContext, WebView, WebViewBuilder};
 
 use crate::clipboard::SystemClipboard;
 use crate::config::{cache_dir, config_dir, config_path, Config};
@@ -27,7 +34,11 @@ use crate::icon::{self, Style};
 use crate::log::log;
 use crate::protocol::now_ms;
 use crate::update::{self, Release};
-use crate::{autostart, balloon, explorer, files, instance, signal, sync};
+#[cfg(windows)]
+use crate::explorer as file_manager;
+#[cfg(not(windows))]
+use crate::nautilus as file_manager;
+use crate::{autostart, files, instance, outbox, signal, sync};
 
 const PAGE: &str = include_str!("../ui/settings.html");
 /// 默认为单栏；屏幕放不下时改用较宽的两栏。
@@ -185,6 +196,7 @@ struct PageState<'a> {
     update: Option<&'a str>,
     /// 正在检查或更新。
     updating: bool,
+    linux: bool,
 }
 
 struct Tray {
@@ -223,6 +235,23 @@ struct App {
     tray: Option<Tray>,
     settings: Option<SettingsWindow>,
     context: WebContext,
+    /// 复制过配对链接后保留：Linux 的剪贴板内容由复制它的程序提供。
+    clipboard: Option<SystemClipboard>,
+}
+
+/// 连接桌面环境，须在其他界面操作之前调用。没有桌面时返回错误。
+#[cfg(not(windows))]
+pub fn prepare() -> Result<()> {
+    use crate::desktop::APP_ID;
+    // 这种渲染方式在部分显卡驱动上会显示空白窗口，简单的页面也用不到它。
+    const RENDERER: &str = "WEBKIT_DISABLE_DMABUF_RENDERER";
+    if std::env::var_os(RENDERER).is_none() {
+        std::env::set_var(RENDERER, "1");
+    }
+    gtk::glib::set_prgname(Some(APP_ID));
+    gtk::init().context("无法连接桌面")?;
+    gtk::Window::set_default_icon_name(APP_ID);
+    Ok(())
 }
 
 /// 启动图形界面。`tray_only` 为真时只显示托盘图标，用于登录时自动启动。
@@ -235,7 +264,7 @@ pub fn run(tray_only: bool) -> Result<()> {
 
 /// 由文件右键菜单调用：交给正在运行的程序发送；没有运行时由本进程启动并发送。
 pub fn send(path: &Path) -> Result<()> {
-    let entry = explorer::enqueue(path)?;
+    let entry = outbox::enqueue(path)?;
     // 多选时会同时启动多个进程，只有一个能成为主程序，其余的等它就绪。
     for _ in 0..50 {
         if signal::raise(signal::SEND) {
@@ -270,7 +299,7 @@ fn run_with(guard: instance::Guard, tray_only: bool) -> Result<()> {
         updating: false,
         check_updates,
         autostart: autostart::is_enabled(),
-        menu: explorer::is_menu_enabled(),
+        menu: file_manager::is_menu_enabled(),
         transfer: None,
         uploads: start_uploader(&proxy),
         status: Status::Unpaired,
@@ -280,6 +309,7 @@ fn run_with(guard: instance::Guard, tray_only: bool) -> Result<()> {
         tray: None,
         settings: None,
         context: WebContext::new(Some(cache_dir()?)),
+        clipboard: None,
         proxy,
     };
 
@@ -425,7 +455,10 @@ impl Tray {
             &PredefinedMenuItem::separator(),
             &quit,
         ])?;
-        let icon = TrayIconBuilder::new()
+        let builder = TrayIconBuilder::new();
+        #[cfg(not(windows))]
+        let builder = builder.with_id(crate::desktop::APP_ID).with_title("ClipSync");
+        let icon = builder
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
             .with_icon(tray_icon_image(icon::CONNECTING)?)
@@ -506,7 +539,7 @@ impl App {
     // ---- 文件 ----
 
     fn send_queued(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
-        let paths = explorer::take_queued();
+        let paths = outbox::take_queued();
         if paths.is_empty() {
             return;
         }
@@ -551,10 +584,17 @@ impl App {
         self.refresh();
     }
 
+    #[cfg(windows)]
     fn balloon(&self, title: &str, text: &str, warning: bool) {
         if let Some(tray) = &self.tray {
-            balloon::show(tray.icon.window_handle().cast(), title, text, warning);
+            crate::balloon::show(tray.icon.window_handle().cast(), title, text, warning);
         }
+    }
+
+    #[cfg(not(windows))]
+    fn balloon(&self, title: &str, text: &str, _warning: bool) {
+        let (title, text) = (title.to_string(), text.to_string());
+        std::thread::spawn(move || crate::notify_send(&title, &text));
     }
 
     // ---- 更新 ----
@@ -594,7 +634,8 @@ impl App {
                 }
                 if self.settings.is_none() {
                     let title = format!("有新版本 {}", release.version);
-                    self.balloon(&title, "右键点托盘图标即可更新", false);
+                    let hint = if cfg!(windows) { "右键点托盘图标即可更新" } else { "点顶栏中的图标即可更新" };
+                    self.balloon(&title, hint, false);
                 }
                 self.update = Some(release);
             }
@@ -668,6 +709,7 @@ impl App {
         }
         if let Some(settings) = &self.settings {
             settings.window.set_window_icon(window_icon_image(style));
+            #[cfg(windows)]
             settings.window.set_taskbar_icon(window_icon_image(style));
             let config = self.config.as_ref();
             settings.call(
@@ -691,6 +733,7 @@ impl App {
                     version: update::current_version(),
                     update: self.update.as_ref().map(|release| release.version.as_str()),
                     updating: self.updating,
+                    linux: cfg!(not(windows)),
                 }],
             );
         }
@@ -708,9 +751,12 @@ impl App {
             Ok(settings) => self.settings = Some(settings),
             Err(error) => {
                 log(format!("无法打开设置窗口：{error:#}"));
-                message_box(&format!(
-                    "无法打开设置窗口：{error:#}\n\n请确认已安装 Microsoft Edge WebView2 运行时。同步不受影响，也可以用 clipsync.exe 在命令行中设置。"
-                ));
+                let hint = if cfg!(windows) {
+                    "请确认已安装 Microsoft Edge WebView2 运行时。同步不受影响，也可以用 clipsync.exe 在命令行中设置。"
+                } else {
+                    "同步不受影响，也可以用 clipsync 在命令行中设置。"
+                };
+                message_box(&format!("无法打开设置窗口：{error:#}\n\n{hint}"));
             }
         }
     }
@@ -718,6 +764,8 @@ impl App {
     fn open_settings(&mut self, target: &EventLoopWindowTarget<UserEvent>) -> Result<SettingsWindow> {
         let screen = target
             .primary_monitor()
+            // Wayland 没有主显示器的概念。
+            .or_else(|| target.available_monitors().next())
             .map(|monitor| monitor.size().to_logical::<f64>(monitor.scale_factor()));
         let saved = WindowState::load();
         let size = window_size(saved.as_ref(), screen);
@@ -729,7 +777,7 @@ impl App {
             .with_visible(false)
             .build(target)?;
         let proxy = self.proxy.clone();
-        let webview = WebViewBuilder::new_with_web_context(&mut self.context)
+        let builder = WebViewBuilder::new_with_web_context(&mut self.context)
             .with_html(PAGE)
             .with_ipc_handler(move |request: Request<String>| {
                 let _ = proxy.send_event(UserEvent::Page(request.into_body()));
@@ -737,9 +785,11 @@ impl App {
             // 只显示内置页面，不允许跳转到其他地址。
             .with_navigation_handler(|url| url.starts_with("data:") || url.starts_with("about:"))
             .with_devtools(false)
-            .with_hotkeys_zoom(false)
-            .with_browser_accelerator_keys(false)
-            .build(&window)?;
+            .with_hotkeys_zoom(false);
+        #[cfg(windows)]
+        let webview = builder.with_browser_accelerator_keys(false).build(&window)?;
+        #[cfg(not(windows))]
+        let webview = builder.build_gtk(window.default_vbox().context("窗口没有内容区域")?)?;
         Ok(SettingsWindow { webview, window, ready: false })
     }
 
@@ -847,11 +897,11 @@ impl App {
                 }
                 "menu" => {
                     if value {
-                        explorer::enable_menu()?;
+                        file_manager::enable_menu()?;
                     } else {
-                        explorer::disable_menu()?;
+                        file_manager::disable_menu()?;
                     }
-                    self.menu = explorer::is_menu_enabled();
+                    self.menu = file_manager::is_menu_enabled();
                     self.refresh();
                 }
                 _ => bail!("未知设置 {name}"),
@@ -867,16 +917,16 @@ impl App {
             Command::Update => self.start_update()?,
             Command::Share => self.share()?,
             Command::CopyLink => {
-                SystemClipboard::new()?.write_private(&self.paired()?.link())?;
+                let mut clipboard = SystemClipboard::new()?;
+                clipboard.write_private(&self.paired()?.link())?;
+                self.clipboard = Some(clipboard);
                 self.notice("已复制配对链接");
             }
-            Command::OpenLog => {
-                autostart::command("explorer").arg(config_dir()?.join("clipsync.log")).spawn()?;
-            }
+            Command::OpenLog => open(&config_dir()?.join("clipsync.log"))?,
             Command::OpenFolder => {
                 let folder = self.paired()?.folder()?;
                 std::fs::create_dir_all(&folder).context("无法创建文件夹")?;
-                autostart::command("explorer").arg(folder).spawn()?;
+                open(&folder)?;
             }
             Command::ChooseFolder => {
                 let current = self.paired()?.folder()?;
@@ -904,8 +954,8 @@ impl App {
     /// 首次配对，并加入文件右键菜单；之后可以在设置中关闭。
     fn join(&mut self, config: Config) -> Result<()> {
         self.adopt(config)?;
-        explorer::enable_menu()?;
-        self.menu = explorer::is_menu_enabled();
+        file_manager::enable_menu()?;
+        self.menu = file_manager::is_menu_enabled();
         self.refresh();
         Ok(())
     }
@@ -962,7 +1012,7 @@ impl WindowState {
 
     fn of(window: &Window) -> Self {
         let maximized = window.is_maximized();
-        let size = window.inner_size().to_logical::<f64>(window.scale_factor());
+        let size = content_size(window);
         // 最大化或最小化时，窗口当前的大小没有意义，保留之前记住的。
         let normal = !maximized && !window.is_minimized();
         let previous = Self::load().filter(|_| !normal);
@@ -975,8 +1025,33 @@ impl WindowState {
     }
 
     fn save(&self) -> Result<()> {
-        Ok(std::fs::write(Self::path()?, serde_json::to_vec(self)?)?)
+        let path = Self::path()?;
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        Ok(std::fs::write(path, serde_json::to_vec(self)?)?)
     }
+}
+
+#[cfg(windows)]
+fn content_size(window: &Window) -> LogicalSize<f64> {
+    window.inner_size().to_logical(window.scale_factor())
+}
+
+/// tao 给出的大小包括 GNOME 窗口自带的标题栏和阴影，直接用来恢复会越来越大。
+#[cfg(not(windows))]
+fn content_size(window: &Window) -> LogicalSize<f64> {
+    use gtk::prelude::GtkWindowExt;
+    let (width, height) = window.gtk_window().size();
+    LogicalSize::new(width.into(), height.into())
+}
+
+/// 用系统默认的程序打开文件或文件夹。
+fn open(path: &Path) -> Result<()> {
+    let program = if cfg!(windows) { "explorer" } else { "xdg-open" };
+    let mut child = autostart::command(program).arg(path).spawn().context("无法打开")?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 /// 打开窗口时的大小，不超出屏幕。
@@ -1041,6 +1116,7 @@ fn image_label(image: bool) -> Option<String> {
 }
 
 /// 显示错误对话框；用于设置窗口本身无法使用的情况。
+#[cfg(windows)]
 pub fn message_box(text: &str) {
     #[link(name = "user32")]
     extern "system" {
@@ -1058,6 +1134,12 @@ pub fn message_box(text: &str) {
     unsafe {
         MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_ICONWARNING);
     }
+}
+
+#[cfg(not(windows))]
+pub fn message_box(text: &str) {
+    eprintln!("{text}");
+    crate::notify_send("ClipSync", text);
 }
 
 #[cfg(test)]

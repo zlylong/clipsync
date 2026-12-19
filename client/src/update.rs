@@ -9,7 +9,11 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+#[cfg(not(windows))]
+use crate::autostart;
 use crate::autostart::command;
+#[cfg(not(windows))]
+use crate::config::config_dir;
 use crate::log::log;
 use crate::protocol::{hex, random_id};
 
@@ -110,8 +114,11 @@ pub fn install(release: &Release) -> Result<PathBuf> {
     #[cfg(not(windows))]
     if is_from_deb(&program) {
         let name = format!("clipsync_{}_{}.deb", release.version, architecture("amd64")?);
-        install_deb(&release.download(&name, &temporary.0)?)?;
-        return Ok(program);
+        // 先取得路径，理由同上。
+        let background = autostart::background_program()?;
+        install_deb(&release.download(&name, &temporary.0)?, autostart::is_gui(&program))?;
+        mark_updated();
+        return Ok(background);
     }
     let name = if cfg!(windows) {
         format!("clipsync-windows-{}.zip", architecture("x64")?)
@@ -187,35 +194,56 @@ fn is_from_deb(program: &Path) -> bool {
     command("dpkg").arg("-S").arg(program).output().is_ok_and(|output| output.status.success())
 }
 
-/// 安装系统软件包需要管理员权限，由 sudo 在终端中询问密码。
+/// 安装系统软件包需要管理员权限：在终端中由 sudo 询问密码，图形界面则由系统弹出对话框。
 #[cfg(not(windows))]
-fn install_deb(package: &Path) -> Result<()> {
+fn install_deb(package: &Path, gui: bool) -> Result<()> {
     let root = command("id").arg("-u").output().is_ok_and(|output| output.stdout == b"0\n");
     let mut install = if root {
         command("apt-get")
     } else {
-        let mut sudo = command("sudo");
-        sudo.arg("apt-get");
-        sudo
+        let mut elevated = command(if gui { "pkexec" } else { "sudo" });
+        elevated.arg("apt-get");
+        elevated
     };
-    let status = install.args(["install", "-y"]).arg(package).status().context("无法运行 apt-get")?;
+    let status = install.args(["install", "-y"]).arg(package).status();
+    let status = status.context("无法运行 apt-get，请在终端中运行 clipsync update")?;
     if !status.success() {
         bail!("没有安装成功");
     }
     Ok(())
 }
 
+/// 先写到同一个文件夹，再改名，中途出错也不会留下不完整的程序。
 #[cfg(not(windows))]
-fn replace(source: &Path, folder: &Path, program: &Path) -> Result<PathBuf> {
-    // 先写到同一个文件夹，再改名，中途出错也不会留下不完整的程序。
-    let staged = folder.join(".clipsync-new");
-    let result = fs::copy(source.join("clipsync"), &staged)
-        .and_then(|_| fs::rename(&staged, program))
-        .with_context(|| format!("无法替换 {}", program.display()));
-    if result.is_err() {
-        let _ = fs::remove_file(&staged);
+fn replace(source: &Path, folder: &Path, _program: &Path) -> Result<PathBuf> {
+    let background = autostart::background_program()?;
+    let programs = [("clipsync", background.clone()), (autostart::GUI_PROGRAM, folder.join(autostart::GUI_PROGRAM))];
+    let staged = |name: &str| folder.join(format!(".{name}-new"));
+    let result = programs
+        .iter()
+        .try_for_each(|(name, _)| fs::copy(source.join(name), staged(name)).map(drop))
+        .and_then(|()| programs.iter().try_for_each(|(name, path)| fs::rename(staged(name), path)))
+        .with_context(|| format!("无法替换 {} 中的程序", folder.display()));
+    for (name, _) in &programs {
+        let _ = fs::remove_file(staged(name));
     }
-    result.map(|()| program.to_path_buf())
+    result?;
+    mark_updated();
+    Ok(background)
+}
+
+/// 留下记号，供图形界面在启动后提示已更新。
+#[cfg(not(windows))]
+fn mark_updated() {
+    if let Ok(folder) = config_dir() {
+        let _ = fs::write(folder.join("updated"), "");
+    }
+}
+
+/// 返回是否刚刚更新过。
+#[cfg(not(windows))]
+pub fn clean_up() -> bool {
+    config_dir().is_ok_and(|folder| fs::remove_file(folder.join("updated")).is_ok())
 }
 
 // ---- Windows ----

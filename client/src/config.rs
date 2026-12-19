@@ -129,12 +129,16 @@ pub fn config_dir() -> Result<PathBuf> {
 }
 
 /// 浏览器组件的缓存目录：体积较大，不放进会漫游的 %APPDATA%。
-#[cfg(windows)]
 pub fn cache_dir() -> Result<PathBuf> {
     if std::env::var_os("CLIPSYNC_CONFIG_DIR").is_some() {
         return Ok(config_dir()?.join("webview"));
     }
-    let base = env_path("LOCALAPPDATA").ok_or_else(|| anyhow!("找不到本地数据目录"))?;
+    let base = if cfg!(windows) {
+        env_path("LOCALAPPDATA")
+    } else {
+        xdg_path("XDG_CACHE_HOME", ".cache")
+    };
+    let base = base.ok_or_else(|| anyhow!("找不到本地数据目录"))?;
     Ok(base.join("clipsync").join("webview"))
 }
 
@@ -143,9 +147,19 @@ pub fn user_config_base() -> Result<PathBuf> {
     let base = if cfg!(windows) {
         env_path("APPDATA")
     } else {
-        env_path("XDG_CONFIG_HOME").or_else(|| env_path("HOME").map(|home| home.join(".config")))
+        xdg_path("XDG_CONFIG_HOME", ".config")
     };
     base.ok_or_else(|| anyhow!("找不到用户配置目录"))
+}
+
+/// 应用菜单、图标等用户数据所在的位置。
+#[cfg(not(windows))]
+pub fn user_data_base() -> Result<PathBuf> {
+    xdg_path("XDG_DATA_HOME", ".local/share").ok_or_else(|| anyhow!("找不到用户数据目录"))
+}
+
+fn xdg_path(variable: &str, default: &str) -> Option<PathBuf> {
+    env_path(variable).or_else(|| env_path("HOME").map(|home| home.join(default)))
 }
 
 #[cfg(windows)]

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 测试更新：在本地模拟发布页面，让客户端把自己更新到“99.0.0”。Linux 和 Windows（Git Bash）通用。
-# Linux 需要 Xvfb；测试 deb 时还需要免密码的 sudo。
+# Linux 需要 Xvfb，并且要在 D-Bus 会话中运行；测试 deb 时还需要免密码的 sudo。
 # 用法：scripts/update-test.sh <clipsync 可执行文件>
 set -euo pipefail
 
@@ -62,7 +62,7 @@ mkdir -p "$tmp/new" "$app" "$release" "$CLIPSYNC_CONFIG_DIR"
 if [ "${OS:-}" = Windows_NT ]; then
   programs="clipsync.exe clipsyncw.exe"
 else
-  programs=clipsync
+  programs="clipsync clipsync-gui"
 fi
 name=${programs%% *}
 for program in $programs; do
@@ -76,7 +76,7 @@ untouched() { for program in $programs; do cmp "$app/$program" "$(dirname "$bin"
 if [ "${OS:-}" = Windows_NT ]; then
   (cd "$tmp/new" && 7z a "$(cygpath -w "$release/clipsync-windows-x64.zip")" $programs > /dev/null)
 else
-  tar -czf "$release/clipsync-linux-x64.tar.gz" -C "$tmp/new" clipsync
+  tar -czf "$release/clipsync-linux-x64.tar.gz" -C "$tmp/new" $programs
   Xvfb :97 -screen 0 320x240x8 > "$tmp/xvfb.log" 2>&1 &
   pids+=($!)
   export DISPLAY=:97
@@ -114,29 +114,32 @@ pids+=($!)
 wait_for "client is running" test -s "$CLIPSYNC_CONFIG_DIR/clipsync.pid"
 wait_for "the running client finds the new version" grep -q "发现新版本 99.0.0" "$log"
 if [ "${OS:-}" != Windows_NT ]; then
+  check "the graphical interface is used" cmp "/proc/$(pid)/exe" "$app/clipsync-gui"
   wait_for "a notification is shown" grep -q "有新版本 99.0.0" "$tmp/notices.log"
 fi
 
 old=$(pid)
 check "update" says "已重新启动后台程序" "$app/$name" update
 check "the programs were replaced" updated
+wait_for "the new version reports the update" grep -q "已更新到" "$log"
 if [ "${OS:-}" = Windows_NT ]; then
-  wait_for "the new version reports the update" grep -q "已更新到" "$log"
   wait_for "the old programs are deleted" test ! -e "$app/clipsync.exe.old" -a ! -e "$app/clipsyncw.exe.old"
 fi
 wait_for "the client was restarted" restarted
 check "only the new one is running" says "已停止" "$app/$name" stop
-check "no temporary files are left" test -z "$(ls -A "$app" | grep -vE '^clipsyncw?(\.exe)?$')"
+check "no temporary files are left" test -z "$(ls -A "$app" | grep -vE '^clipsync(w?\.exe|-gui)?$')"
 
 if [ "${OS:-}" != Windows_NT ] && dpkg -S "$bin" > /dev/null 2>&1; then
   mkdir -p "$tmp/source/client" "$tmp/source/scripts"
   sed 's/^version = ".*"/version = "99.0.0"/' "$root/client/Cargo.toml" > "$tmp/source/client/Cargo.toml"
   cp "$root/README.md" "$tmp/source/"
   cp "$root/scripts/build-deb.sh" "$tmp/source/scripts/"
-  bash "$tmp/source/scripts/build-deb.sh" "$tmp/new/clipsync" amd64 "$release" > /dev/null
+  bash "$tmp/source/scripts/build-deb.sh" "$tmp/new" amd64 "$release" > /dev/null
   publish 99.0.0
   check "update the deb package" says "已更新到 99.0.0" "$bin" update
   check "the package manager knows the new version" test "$(dpkg-query -W -f '${Version}' clipsync)" = 99.0.0
-  check "the installed program was replaced" cmp "$bin" "$tmp/new/clipsync"
+  for program in $programs; do
+    check "the installed $program was replaced" cmp "$(dirname "$bin")/$program" "$tmp/new/$program"
+  done
 fi
 echo "all good"

@@ -42,7 +42,6 @@ pub fn stop() -> Result<bool> {
 /// 结束正在运行的实例，并取得它释放的锁。
 fn end_running() -> Result<Option<Guard>> {
     // 图形界面可以自行退出，这样托盘图标会立即消失。
-    #[cfg(windows)]
     if crate::signal::raise(crate::signal::QUIT) {
         if let Some(guard) = wait_for_lock()? {
             return Ok(Some(guard));

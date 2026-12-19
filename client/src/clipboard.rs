@@ -130,9 +130,17 @@ impl SystemClipboard {
             .text(text)
     }
 
+    #[cfg(not(windows))]
+    pub fn write_private(&mut self, text: &str) -> Result<(), Error> {
+        use arboard::SetExtLinux;
+        self.inner.set().exclude_from_history().text(text)
+    }
+
     fn read_text(&mut self) -> Result<Read, Error> {
         match self.inner.get_text() {
             Ok(text) if text.is_empty() => Ok(Read::Nothing),
+            // Linux 上无法识别“不要记录”的标记，至少不发送含有密钥的配对链接。
+            Ok(text) if text.starts_with("clipsync://pair?") => Ok(Read::Nothing),
             Ok(text) => Ok(Read::Text(text)),
             Err(Error::ContentNotAvailable | Error::ConversionFailure) => Ok(Read::Nothing),
             Err(error) => Err(error),

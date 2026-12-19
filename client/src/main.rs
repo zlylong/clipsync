@@ -62,6 +62,11 @@ fn execute() -> Result<()> {
         ["install"] => {
             Config::load()?;
             println!("已设置自动启动，并在后台运行：{}", autostart::install()?.display());
+            #[cfg(not(windows))]
+            match autostart::gui_program() {
+                Some(program) => clipsync_core::desktop::install(&program)?,
+                None => println!("图形界面不可用：缺少 clipsync-gui 或它需要的系统库（见 README）"),
+            }
             Ok(())
         }
         ["stop"] => {
@@ -70,6 +75,8 @@ fn execute() -> Result<()> {
         }
         ["uninstall"] => {
             autostart::uninstall()?;
+            #[cfg(not(windows))]
+            clipsync_core::desktop::uninstall()?;
             instance::stop()?;
             println!("已取消自动启动。配置仍保留在 {}", config_path()?.display());
             Ok(())

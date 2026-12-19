@@ -24,7 +24,7 @@
   [hidden] { display: none !important; }
   body {
     max-width: 1040px; margin: 0 auto; padding: 20px; background: var(--page); color: var(--text);
-    font: 14px/1.5 "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+    font: 14px/1.5 "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
     cursor: default; user-select: none;
   }
   h1 { font-size: 20px; line-height: 1.3; font-weight: 600; margin: 0; }
@@ -149,7 +149,7 @@
       <section>
         <h2>文件</h2>
         <div class="card">
-          <label class="row"><span>在文件右键菜单中显示“发送到我的设备”</span><input type="checkbox" data-name="menu"></label>
+          <label class="row"><span id="menu-label">在文件右键菜单中显示“发送到我的设备”</span><input type="checkbox" data-name="menu"></label>
           <div class="row">
             <span>收到的文件存放在<span id="folder" class="muted small"></span></span>
             <button id="open-folder">打开</button><button id="choose-folder">更改</button>
@@ -257,6 +257,7 @@
     $("detail").textContent = next.detail ?? "";
     for (const box of document.querySelectorAll("[data-name]")) box.checked = next[box.dataset.name];
     if (document.activeElement !== $("device")) $("device").value = next.device;
+    if (next.linux) $("menu-label").textContent = "在文件右键菜单的“脚本”中显示“发送到我的设备”";
     $("folder").textContent = $("folder").title = next.folder;
     $("version").textContent = `ClipSync ${next.version}`;
     $("update").disabled = next.updating;
