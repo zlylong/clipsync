@@ -3,6 +3,9 @@
     <cache-path
         name="images"
         path="images/" />
+    <cache-path
+        name="updates"
+        path="updates/" />
     <external-files-path
         name="files"
         path="Download/" />

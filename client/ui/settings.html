@@ -84,6 +84,7 @@
   .setup p { margin: 2px 0 12px; }
   .setup h2 { margin: 0; }
   .inline { display: flex; gap: 8px; }
+  button.link.available { color: var(--accent); font-weight: 600; }
   footer { display: flex; justify-content: space-between; align-items: center; margin-top: 16px; }
 
   #notice {
@@ -143,6 +144,7 @@
     <h2>本机</h2>
     <div class="card">
       <label class="row"><span>登录时自动启动</span><input type="checkbox" data-name="autostart"></label>
+      <label class="row"><span>每天检查一次新版本</span><input type="checkbox" data-name="updates"></label>
       <label class="row"><span>设备名称</span><input type="text" id="device" maxlength="40" spellcheck="false"></label>
     </div>
 
@@ -174,6 +176,7 @@
 
   <footer>
     <span id="version" class="muted small"></span>
+    <button class="link small" id="update"></button>
     <button class="link small" id="log">打开日志</button>
   </footer>
 
@@ -245,6 +248,11 @@
     if (document.activeElement !== $("device")) $("device").value = next.device;
     $("folder").textContent = $("folder").title = next.folder;
     $("version").textContent = `ClipSync ${next.version}`;
+    $("update").disabled = next.updating;
+    $("update").classList.toggle("available", next.update !== null);
+    $("update").textContent = next.update === null
+      ? (next.updating ? "正在检查…" : "检查更新")
+      : (next.updating ? `正在更新到 ${next.update}…` : `更新到 ${next.update}`);
     renderLast();
     if (first) send({ cmd: "shown" });
   }
@@ -280,6 +288,7 @@
   $("copy").addEventListener("click", () => send({ cmd: "copyLink" }));
   $("open-folder").addEventListener("click", () => send({ cmd: "openFolder" }));
   $("choose-folder").addEventListener("click", () => send({ cmd: "chooseFolder" }));
+  $("update").addEventListener("click", () => send({ cmd: "update" }));
   $("log").addEventListener("click", () => send({ cmd: "openLog" }));
   $("unpair").addEventListener("click", () => $("unpair-dialog").showModal());
   $("unpair-confirm").addEventListener("click", () => { $("unpair-dialog").close(); send({ cmd: "unpair" }); });

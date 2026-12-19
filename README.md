@@ -52,7 +52,7 @@ Android (Kotlin)┘
 | `clipsync-windows-arm64` | ARM 版 Windows 11 |
 | `clipsync-android` | Android APK |
 
-推送 `v1.0.1` 这样的标签，会自动创建包含以上文件的 GitHub Release。
+推送 `v1.1.0` 这样的标签，会自动创建包含以上文件的 GitHub Release。
 
 也可以自行编译客户端：`cd client && cargo build --release`，需要 Rust 1.92 以上。
 
@@ -82,7 +82,7 @@ Windows 11 默认把新图标收进 `^` 菜单，把它拖到任务栏上即可�
 Debian、Ubuntu 及其衍生版可以安装 deb 包（在下载目录中执行，ARM 设备把 `amd64` 换成 `arm64`）：
 
 ```
-sudo apt install ./clipsync_1.0.1_amd64.deb
+sudo apt install ./clipsync_1.1.0_amd64.deb
 ```
 
 其他发行版解压 `tar.gz`，把 `clipsync` 放到 `PATH` 中的固定目录。
@@ -136,6 +136,20 @@ clipsync install
 - 设备离线时错过的内容会在重连后补收，中转保留 1 小时。
 - 中转不会告诉你某台设备是否已经收到。
 - Android 上分享的图片和文件，以及各系统发送的文件，重试几次仍失败就会提示，需要重新发送。
+
+## 6. 更新
+
+客户端每天向 GitHub 查询一次新版本，发现后提示你，由你决定何时更新。下载的文件与发布时登记的 SHA-256 一致才会安装，配对和设置都会保留。
+
+| 系统 | 更新方式 | 关闭自动检查 |
+| --- | --- | --- |
+| Windows | 在托盘右键菜单或设置窗口底部点“更新到 …”，程序会自动替换并重启 | 设置窗口的“每天检查一次新版本” |
+| Linux | 运行 `clipsync update`；用 deb 安装的会通过 `sudo apt-get` 更新 | 把配置文件 `config.json` 中的 `updates` 改为 `false`，然后重启客户端 |
+| Android | 在应用中点“更新到 …”，再在系统的安装界面确认 | 应用中的“每天检查一次新版本” |
+
+- 1.0.1 及更早的版本没有这项功能，需要先手动安装一次新版本。
+- 查询会让 GitHub 看到你的 IP 地址和客户端版本号，不会发送其他信息。
+- 如果 Fork 了本仓库，请把 `client/src/update.rs` 和 `Updater.kt` 中的地址改成你自己的仓库。
 
 ## Android 的限制
 

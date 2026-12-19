@@ -27,6 +27,9 @@ pub struct Config {
     /// 是否同步截图等图片。
     #[serde(default = "enabled")]
     pub images: bool,
+    /// 是否每天检查一次新版本。
+    #[serde(default = "enabled")]
+    pub updates: bool,
     /// 收到的文件存放在哪里；为空时使用下载目录中的 ClipSync 文件夹。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<PathBuf>,
@@ -49,6 +52,7 @@ impl Config {
             send: true,
             receive: true,
             images: true,
+            updates: true,
             folder: None,
             paused: false,
         })

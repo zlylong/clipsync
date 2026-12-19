@@ -26,10 +26,11 @@ use crate::config::{cache_dir, config_dir, config_path, Config};
 use crate::icon::{self, Style};
 use crate::log::log;
 use crate::protocol::now_ms;
+use crate::update::{self, Release};
 use crate::{autostart, balloon, explorer, files, instance, signal, sync};
 
 const PAGE: &str = include_str!("../ui/settings.html");
-const WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(460.0, 840.0);
+const WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(460.0, 880.0);
 const TRAY_ICON_SIZE: u32 = 32;
 const WINDOW_ICON_SIZE: u32 = 64;
 const MAX_DEVICE_NAME: usize = 40;
@@ -46,11 +47,24 @@ enum UserEvent {
     /// 用户选择了新的存放文件夹。
     Folder(PathBuf),
     Menu(MenuEvent),
+    Update(UpdateEvent),
     /// 设置页面发来的命令（JSON）。
     Page(String),
     Sync { generation: u64, event: sync::Event },
     /// 同步线程结束；有错误说明它无法继续。
     Stopped { generation: u64, error: Option<String> },
+}
+
+enum UpdateEvent {
+    /// 发现新版本；`manual` 表示由用户发起检查。
+    Available { release: Release, manual: bool },
+    /// 用户发起检查，但没有新版本。
+    Latest,
+    Failed(String),
+    /// 已替换程序，启动它即可。
+    Installed(PathBuf),
+    /// 本程序刚刚更新过。
+    Updated,
 }
 
 /// 与 settings.html 中 `send()` 的调用对应。
@@ -72,6 +86,8 @@ enum Command {
     OpenLog,
     OpenFolder,
     ChooseFolder,
+    /// 检查新版本；已经发现时开始更新。
+    Update,
 }
 
 #[derive(Clone, PartialEq)]
@@ -153,12 +169,17 @@ struct PageState<'a> {
     send: bool,
     receive: bool,
     images: bool,
+    updates: bool,
     autostart: bool,
     menu: bool,
     folder: String,
     last: Option<&'a Activity>,
     transfer: Option<&'a Transfer>,
     version: &'a str,
+    /// 可以更新到的版本。
+    update: Option<&'a str>,
+    /// 正在检查或更新。
+    updating: bool,
 }
 
 struct Tray {
@@ -166,6 +187,7 @@ struct Tray {
     status: MenuItem,
     open: MenuItem,
     pause: CheckMenuItem,
+    update: MenuItem,
     quit: MenuItem,
 }
 
@@ -185,6 +207,10 @@ struct App {
     last: Option<Activity>,
     transfer: Option<Transfer>,
     uploads: Sender<(Config, PathBuf)>,
+    update: Option<Release>,
+    updating: bool,
+    /// 是否自动检查新版本，供后台线程读取。
+    check_updates: Arc<AtomicBool>,
     /// 当前同步线程的停止标志。
     stop: Option<Arc<AtomicBool>>,
     /// 每次重启同步都会递增，用来忽略旧线程迟到的事件。
@@ -229,8 +255,15 @@ fn run_with(guard: instance::Guard, tray_only: bool) -> Result<()> {
     forward_signal(signal::SEND, &proxy, || UserEvent::SendQueued);
     forward_tray_events(&proxy);
 
+    let config = load_config();
+    let check_updates = Arc::new(AtomicBool::new(config.as_ref().is_none_or(|c| c.updates)));
+    start_update_checks(&proxy, &check_updates);
+
     let mut app = App {
-        config: load_config(),
+        config,
+        update: None,
+        updating: false,
+        check_updates,
         autostart: autostart::is_enabled(),
         menu: explorer::is_menu_enabled(),
         transfer: None,
@@ -271,6 +304,7 @@ fn run_with(guard: instance::Guard, tray_only: bool) -> Result<()> {
                 app.report(result);
             }
             Event::UserEvent(UserEvent::Menu(event)) => app.menu(&event, target, control_flow),
+            Event::UserEvent(UserEvent::Update(event)) => app.update_event(event),
             Event::UserEvent(UserEvent::Page(message)) => app.page(&message),
             Event::UserEvent(UserEvent::Sync { generation, event }) => {
                 if generation == app.generation {
@@ -333,6 +367,24 @@ fn start_uploader(proxy: &EventLoopProxy<UserEvent>) -> Sender<(Config, PathBuf)
     sender
 }
 
+fn start_update_checks(proxy: &EventLoopProxy<UserEvent>, enabled: &Arc<AtomicBool>) {
+    let cleaner = proxy.clone();
+    std::thread::spawn(move || {
+        if update::clean_up() {
+            let _ = cleaner.send_event(UserEvent::Update(UpdateEvent::Updated));
+        }
+    });
+    let proxy = proxy.clone();
+    let enabled = enabled.clone();
+    update::watch(
+        move || enabled.load(Ordering::Relaxed),
+        move |release| {
+            let event = UpdateEvent::Available { release, manual: false };
+            let _ = proxy.send_event(UserEvent::Update(event));
+        },
+    );
+}
+
 fn forward_tray_events(proxy: &EventLoopProxy<UserEvent>) {
     let menu_proxy = proxy.clone();
     MenuEvent::set_event_handler(Some(Arc::new(move |event| {
@@ -356,6 +408,7 @@ impl Tray {
         let status = MenuItem::new("ClipSync", false, None);
         let open = MenuItem::new("打开 ClipSync", true, None);
         let pause = CheckMenuItem::new("暂停同步", true, false, None);
+        let update = MenuItem::new("检查更新", true, None);
         let quit = MenuItem::new("退出", true, None);
         let menu = Menu::new();
         menu.append_items(&[
@@ -363,6 +416,7 @@ impl Tray {
             &PredefinedMenuItem::separator(),
             &open,
             &pause,
+            &update,
             &PredefinedMenuItem::separator(),
             &quit,
         ])?;
@@ -372,7 +426,7 @@ impl Tray {
             .with_icon(tray_icon_image(icon::CONNECTING)?)
             .with_tooltip("ClipSync")
             .build()?;
-        Ok(Self { icon, status, open, pause, quit })
+        Ok(Self { icon, status, open, pause, update, quit })
     }
 }
 
@@ -498,6 +552,90 @@ impl App {
         }
     }
 
+    // ---- 更新 ----
+
+    /// 检查新版本；已经发现时下载并安装。
+    fn start_update(&mut self) -> Result<()> {
+        if self.updating {
+            return Ok(());
+        }
+        if self.update.is_some() && self.transfer.is_some() {
+            bail!("正在传输文件，请在完成后更新");
+        }
+        self.updating = true;
+        self.refresh();
+        let release = self.update.clone();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let result = match release {
+                Some(release) => update::install(&release).map(UpdateEvent::Installed),
+                None => update::check().map(|found| match found {
+                    Some(release) => UpdateEvent::Available { release, manual: true },
+                    None => UpdateEvent::Latest,
+                }),
+            };
+            let event = result.unwrap_or_else(|error| UpdateEvent::Failed(format!("{error:#}")));
+            let _ = proxy.send_event(UserEvent::Update(event));
+        });
+        Ok(())
+    }
+
+    fn update_event(&mut self, event: UpdateEvent) {
+        match event {
+            UpdateEvent::Available { release, manual } => {
+                // 自动检查可能恰好在安装期间完成，不能因此允许再次开始。
+                if manual {
+                    self.updating = false;
+                }
+                if self.settings.is_none() {
+                    let title = format!("有新版本 {}", release.version);
+                    self.balloon(&title, "右键点托盘图标即可更新", false);
+                }
+                self.update = Some(release);
+            }
+            UpdateEvent::Latest => {
+                self.updating = false;
+                self.tell("已是最新版本", false);
+            }
+            UpdateEvent::Failed(reason) => {
+                self.updating = false;
+                log(&reason);
+                self.tell(&reason, true);
+            }
+            UpdateEvent::Installed(program) => {
+                // 新程序启动后会让本程序退出。
+                if let Err(error) = autostart::start(&program) {
+                    self.updating = false;
+                    self.tell(&format!("{error:#}"), true);
+                }
+            }
+            UpdateEvent::Updated => {
+                let version = update::current_version();
+                log(format!("已更新到 {version}"));
+                self.balloon("ClipSync 已更新", &format!("当前版本 {version}"), false);
+            }
+        }
+        self.refresh();
+    }
+
+    /// 设置窗口打开时在其中提示，否则用托盘通知。
+    fn tell(&self, text: &str, warning: bool) {
+        if self.settings.is_some() {
+            self.notice(text);
+        } else {
+            self.balloon("ClipSync 更新", text, warning);
+        }
+    }
+
+    fn update_label(&self) -> String {
+        match &self.update {
+            Some(release) if self.updating => format!("正在更新到 {}…", release.version),
+            Some(release) => format!("更新到 {}", release.version),
+            None if self.updating => "正在检查更新…".into(),
+            None => "检查更新".into(),
+        }
+    }
+
     // ---- 托盘与窗口 ----
 
     /// 把当前状态反映到托盘、任务栏图标和设置页面。
@@ -518,6 +656,8 @@ impl App {
             };
             let _ = tray.icon.set_tooltip(Some(tooltip));
             tray.status.set_text(title);
+            tray.update.set_text(self.update_label());
+            tray.update.set_enabled(!self.updating);
             tray.pause.set_enabled(self.config.is_some());
             tray.pause.set_checked(self.config.as_ref().is_some_and(|config| config.paused));
         }
@@ -535,6 +675,7 @@ impl App {
                     send: config.is_some_and(|c| c.send),
                     receive: config.is_some_and(|c| c.receive),
                     images: config.is_some_and(|c| c.images),
+                    updates: config.is_some_and(|c| c.updates),
                     autostart: self.autostart,
                     menu: self.menu,
                     folder: config
@@ -542,7 +683,9 @@ impl App {
                         .map_or_else(String::new, |folder| folder.display().to_string()),
                     last: self.last.as_ref(),
                     transfer: self.transfer.as_ref(),
-                    version: env!("CARGO_PKG_VERSION"),
+                    version: update::current_version(),
+                    update: self.update.as_ref().map(|release| release.version.as_str()),
+                    updating: self.updating,
                 }],
             );
         }
@@ -609,6 +752,10 @@ impl App {
             let paused = self.config.as_ref().is_some_and(|config| config.paused);
             let result = self.change(|config| config.paused = !paused);
             self.report(result);
+        } else if event.id == *tray.update.id() {
+            if let Err(error) = self.start_update() {
+                self.tell(&format!("{error:#}"), true);
+            }
         } else if event.id == *tray.quit.id() {
             self.quit(control_flow);
         }
@@ -676,6 +823,10 @@ impl App {
                 "receive" => self.change(|config| config.receive = value)?,
                 "images" => self.change(|config| config.images = value)?,
                 "paused" => self.change(|config| config.paused = value)?,
+                "updates" => {
+                    self.change(|config| config.updates = value)?;
+                    self.check_updates.store(value, Ordering::Relaxed);
+                }
                 "autostart" => {
                     if value {
                         autostart::enable()?;
@@ -704,6 +855,7 @@ impl App {
                 self.change(|config| config.device = name)?;
             }
             Command::Retry => self.restart_sync(),
+            Command::Update => self.start_update()?,
             Command::Share => self.share()?,
             Command::CopyLink => {
                 SystemClipboard::new()?.write_private(&self.paired()?.link())?;

@@ -40,6 +40,26 @@ class Prefs(context: Context) {
         get() = store.getString("folder", null)
         set(value) = store.edit().putString("folder", value).apply()
 
+    /** 是否每天检查一次新版本。 */
+    var updates: Boolean
+        get() = store.getBoolean("updates", true)
+        set(value) = store.edit().putBoolean("updates", value).apply()
+
+    /** 在此时间之后再检查新版本。 */
+    var nextCheck: Long
+        get() = store.getLong("nextCheck", 0)
+        set(value) = store.edit().putLong("nextCheck", value).apply()
+
+    /** 最近一次查到的版本，见 [Release]。 */
+    var release: String?
+        get() = store.getString("release", null)
+        set(value) = store.edit().putString("release", value).apply()
+
+    /** 已通知过的版本，不重复通知。 */
+    var notifiedVersion: String?
+        get() = store.getString("notifiedVersion", null)
+        set(value) = store.edit().putString("notifiedVersion", value).apply()
+
     /** 最近收到的文件的 ID，重连时不重复下载。 */
     fun hasReceived(id: String): Boolean = id in received()
 

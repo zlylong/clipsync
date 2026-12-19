@@ -9,6 +9,8 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- 打开系统的安装界面来更新本应用。 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!-- 仅“自动发送”（实验性）需要，默认不会获得，须由用户用 adb 手动授予。 -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />

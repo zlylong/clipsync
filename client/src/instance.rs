@@ -26,6 +26,10 @@ pub fn acquire(replace: bool) -> Result<Guard> {
     bail!("clipsync 已在运行；可先执行 clipsync stop")
 }
 
+pub fn is_running() -> Result<bool> {
+    Ok(try_acquire()?.is_none())
+}
+
 /// 返回是否有实例被结束。
 pub fn stop() -> Result<bool> {
     if try_acquire()?.is_some() {

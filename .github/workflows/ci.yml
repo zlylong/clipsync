@@ -79,6 +79,9 @@ jobs:
             tar -czf ../dist/clipsync-${{ matrix.name }}.tar.gz -C $out clipsync
             bash ../scripts/build-deb.sh $out/clipsync ${{ matrix.deb }} ../dist
           fi
+      - name: Test updating
+        if: matrix.name == 'windows-x64'
+        run: bash ../scripts/update-test.sh target/${{ matrix.target }}/release/clipsync.exe
       - uses: actions/upload-artifact@v4
         with:
           name: clipsync-${{ matrix.name }}
@@ -106,6 +109,7 @@ jobs:
           dpkg-deb --info dist/*.deb
           sudo apt-get install -y --no-install-recommends ./dist/*.deb
       - run: bash scripts/e2e.sh /usr/bin/clipsync
+      - run: bash scripts/update-test.sh /usr/bin/clipsync
 
   android:
     name: Android
@@ -150,10 +154,17 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - name: Check that the tag matches the version of the clients
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          grep -qx "version = \"$version\"" client/Cargo.toml
+          grep -q "versionName = \"$version\"" android/app/build.gradle.kts
+      - run: bash scripts/update-manifest.sh dist "${GITHUB_REF_NAME#v}"
       - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

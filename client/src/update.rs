@@ -1,0 +1,307 @@
+//! 检查并安装新版本。新版本来自 GitHub Releases，下载后按发布时登记的 SHA-256 校验。
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use crate::autostart::command;
+use crate::log::log;
+use crate::protocol::{hex, random_id};
+
+const RELEASES: &str = "https://github.com/zlylong/clipsync/releases";
+/// 测试时用来代替上面的地址。
+const RELEASES_VARIABLE: &str = "CLIPSYNC_RELEASES_URL";
+/// 登录后先让同步连接上，再检查更新。
+const FIRST_CHECK: Duration = Duration::from_secs(30);
+const CHECK_EVERY: Duration = Duration::from_secs(24 * 3600);
+const RETRY_AFTER: Duration = Duration::from_secs(6 * 3600);
+const MAX_MANIFEST: u64 = 100_000;
+const MAX_DOWNLOAD: u64 = 100_000_000;
+
+/// 一个新版本，内容来自发布时生成的 update.json。
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Release {
+    pub version: String,
+    /// 文件名和它的 SHA-256。
+    files: HashMap<String, String>,
+}
+
+pub fn current_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+fn releases_url() -> String {
+    std::env::var(RELEASES_VARIABLE).unwrap_or_else(|_| RELEASES.to_string())
+}
+
+/// 查询最新版本；已是最新时返回 None。
+pub fn check() -> Result<Option<Release>> {
+    let manifest = fetch(&format!("{}/latest/download/update.json", releases_url()), MAX_MANIFEST)
+        .context("无法查询新版本")?;
+    newer(&manifest, current_version())
+}
+
+fn newer(manifest: &[u8], current: &str) -> Result<Option<Release>> {
+    let release: Release = serde_json::from_slice(manifest).context("无法识别的版本信息")?;
+    Ok((parse_version(&release.version)? > parse_version(current)?).then_some(release))
+}
+
+/// 版本号会用在下载地址中，所以只接受“数字.数字.数字”。
+fn parse_version(text: &str) -> Result<[u32; 3]> {
+    let parts: Option<Vec<u32>> = text
+        .split('.')
+        .map(|part| part.bytes().all(|b| b.is_ascii_digit()).then(|| part.parse().ok()).flatten())
+        .collect();
+    parts
+        .and_then(|parts| parts.try_into().ok())
+        .ok_or_else(|| anyhow!("无法识别的版本号 {text}"))
+}
+
+/// 在后台线程中定期检查，每发现一个新版本通知一次。`enabled` 为假时跳过。
+pub fn watch(
+    enabled: impl Fn() -> bool + Send + 'static,
+    notify: impl Fn(Release) + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        let mut known = String::new();
+        std::thread::sleep(FIRST_CHECK);
+        loop {
+            let pause = match enabled().then(check) {
+                None => RETRY_AFTER,
+                Some(Ok(release)) => {
+                    if let Some(release) = release.filter(|release| release.version != known) {
+                        log(format!("发现新版本 {}", release.version));
+                        known.clone_from(&release.version);
+                        notify(release);
+                    }
+                    CHECK_EVERY
+                }
+                Some(Err(error)) => {
+                    log(format!("{error:#}"));
+                    RETRY_AFTER
+                }
+            };
+            std::thread::sleep(pause);
+        }
+    });
+}
+
+/// 下载并替换当前的程序，返回更新后应启动的程序。正在运行的实例不受影响，需要另行重启。
+pub fn install(release: &Release) -> Result<PathBuf> {
+    // 替换之后 current_exe 可能指向已删除的旧文件，所以要先取得路径。
+    let program = std::env::current_exe()?;
+    let temporary = TemporaryFolder::new()?;
+    #[cfg(not(windows))]
+    if is_from_deb(&program) {
+        let name = format!("clipsync_{}_{}.deb", release.version, architecture("amd64")?);
+        install_deb(&release.download(&name, &temporary.0)?)?;
+        return Ok(program);
+    }
+    let name = if cfg!(windows) {
+        format!("clipsync-windows-{}.zip", architecture("x64")?)
+    } else {
+        format!("clipsync-linux-{}.tar.gz", architecture("x64")?)
+    };
+    extract(&release.download(&name, &temporary.0)?, &temporary.0)?;
+    let folder = program.parent().context("无法确定程序所在的文件夹")?;
+    replace(&temporary.0, folder, &program)
+}
+
+/// 本机处理器在文件名中的写法；64 位 Intel 和 AMD 的写法由参数给出。
+fn architecture(x86_64: &'static str) -> Result<&'static str> {
+    match std::env::consts::ARCH {
+        "x86_64" => Ok(x86_64),
+        "aarch64" => Ok("arm64"),
+        other => bail!("没有适用于 {other} 的安装包"),
+    }
+}
+
+impl Release {
+    fn download(&self, name: &str, folder: &Path) -> Result<PathBuf> {
+        let expected = self.files.get(name).with_context(|| format!("新版本中没有 {name}"))?;
+        let url = format!("{}/download/v{}/{name}", releases_url(), self.version);
+        let data = fetch(&url, MAX_DOWNLOAD).with_context(|| format!("无法下载 {name}"))?;
+        if hex(&Sha256::digest(&data)) != *expected {
+            bail!("{name} 校验失败，没有安装");
+        }
+        let path = folder.join(name);
+        fs::write(&path, data).with_context(|| format!("无法写入 {}", path.display()))?;
+        Ok(path)
+    }
+}
+
+fn fetch(url: &str, limit: u64) -> Result<Vec<u8>> {
+    // 若已安装过则返回 Err，可以忽略。
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(600)))
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .user_agent(concat!("clipsync/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .into();
+    let mut response = agent.get(url).call()?;
+    Ok(response.body_mut().with_config().limit(limit).read_to_vec()?)
+}
+
+/// Windows 10 起自带的 tar 也能解开 zip。
+fn extract(archive: &Path, folder: &Path) -> Result<()> {
+    let tar = if cfg!(windows) {
+        let system = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        Path::new(&system).join("System32").join("tar.exe")
+    } else {
+        "tar".into()
+    };
+    let output = command(tar)
+        .arg("-xf")
+        .arg(archive)
+        .arg("-C")
+        .arg(folder)
+        .output()
+        .context("无法运行 tar")?;
+    if !output.status.success() {
+        bail!("无法解压：{}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    Ok(())
+}
+
+// ---- Linux ----
+
+#[cfg(not(windows))]
+fn is_from_deb(program: &Path) -> bool {
+    command("dpkg").arg("-S").arg(program).output().is_ok_and(|output| output.status.success())
+}
+
+/// 安装系统软件包需要管理员权限，由 sudo 在终端中询问密码。
+#[cfg(not(windows))]
+fn install_deb(package: &Path) -> Result<()> {
+    let root = command("id").arg("-u").output().is_ok_and(|output| output.stdout == b"0\n");
+    let mut install = if root {
+        command("apt-get")
+    } else {
+        let mut sudo = command("sudo");
+        sudo.arg("apt-get");
+        sudo
+    };
+    let status = install.args(["install", "-y"]).arg(package).status().context("无法运行 apt-get")?;
+    if !status.success() {
+        bail!("没有安装成功");
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace(source: &Path, folder: &Path, program: &Path) -> Result<PathBuf> {
+    // 先写到同一个文件夹，再改名，中途出错也不会留下不完整的程序。
+    let staged = folder.join(".clipsync-new");
+    let result = fs::copy(source.join("clipsync"), &staged)
+        .and_then(|_| fs::rename(&staged, program))
+        .with_context(|| format!("无法替换 {}", program.display()));
+    if result.is_err() {
+        let _ = fs::remove_file(&staged);
+    }
+    result.map(|()| program.to_path_buf())
+}
+
+// ---- Windows ----
+
+#[cfg(windows)]
+const PROGRAMS: [&str; 2] = ["clipsync.exe", "clipsyncw.exe"];
+
+/// 正在运行的程序不能覆盖或删除，但可以改名。旧文件由新程序在启动后删除。
+#[cfg(windows)]
+fn replace(source: &Path, folder: &Path, _program: &Path) -> Result<PathBuf> {
+    let explain = || format!("无法替换 {} 中的程序", folder.display());
+    for name in PROGRAMS {
+        fs::copy(source.join(name), folder.join(format!("{name}.new"))).with_context(explain)?;
+    }
+    for (index, name) in PROGRAMS.iter().enumerate() {
+        if let Err(error) = swap(folder, name) {
+            for done in &PROGRAMS[..index] {
+                let _ = fs::remove_file(folder.join(done));
+                let _ = fs::rename(folder.join(format!("{done}.old")), folder.join(done));
+            }
+            for name in PROGRAMS {
+                let _ = fs::remove_file(folder.join(format!("{name}.new")));
+            }
+            return Err(error).with_context(explain);
+        }
+    }
+    Ok(folder.join("clipsyncw.exe"))
+}
+
+#[cfg(windows)]
+fn swap(folder: &Path, name: &str) -> std::io::Result<()> {
+    let current = folder.join(name);
+    let old = folder.join(format!("{name}.old"));
+    if old.exists() {
+        fs::remove_file(&old)?;
+    }
+    let existed = current.exists();
+    if existed {
+        fs::rename(&current, &old)?;
+    }
+    fs::rename(folder.join(format!("{name}.new")), &current).inspect_err(|_| {
+        if existed {
+            let _ = fs::rename(&old, &current);
+        }
+    })
+}
+
+/// 删除上次更新留下的旧程序，返回是否刚刚更新过。旧程序可能还在退出，所以要等一会儿。
+#[cfg(windows)]
+pub fn clean_up() -> bool {
+    let Ok(program) = std::env::current_exe() else { return false };
+    let mut updated = false;
+    for name in PROGRAMS {
+        let old = program.with_file_name(format!("{name}.old"));
+        for _ in 0..20 {
+            if !old.exists() {
+                break;
+            }
+            if fs::remove_file(&old).is_ok() {
+                updated = true;
+            } else {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+    updated
+}
+
+/// 用完后自动删除的临时文件夹。
+struct TemporaryFolder(PathBuf);
+
+impl TemporaryFolder {
+    fn new() -> Result<Self> {
+        let path = std::env::temp_dir().join(format!("clipsync-update-{}", random_id()?));
+        fs::create_dir(&path).context("无法创建临时文件夹")?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for TemporaryFolder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compares_versions_as_numbers() {
+        let manifest = |version: &str| format!(r#"{{"version":"{version}","files":{{"a":"b"}}}}"#);
+        let found = |version: &str| newer(manifest(version).as_bytes(), "1.9.3").unwrap().is_some();
+        assert!(found("1.10.0") && found("2.0.0") && found("1.9.4"));
+        assert!(!found("1.9.3") && !found("1.9.2") && !found("0.99.99"));
+        for version in ["1.10", "1.10.0.1", "v1.10.0", "1.+1.0", "1..0", "1.10.0/../x", ""] {
+            assert!(newer(manifest(version).as_bytes(), "1.9.3").is_err(), "{version}");
+        }
+    }
+}

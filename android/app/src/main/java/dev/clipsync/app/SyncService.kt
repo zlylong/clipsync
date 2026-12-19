@@ -124,6 +124,7 @@ class SyncService : Service() {
         override fun onReceive(context: Context, intent: Intent) {
             backoff = MIN_BACKOFF
             connect()
+            Updater.checkIfDue(this@SyncService)
         }
     }
 

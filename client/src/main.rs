@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use anyhow::{bail, Context, Result};
 use clipsync_core::config::{config_path, Config};
 use clipsync_core::protocol::{decode_key, Keys};
-use clipsync_core::{autostart, files, instance, sync};
+use clipsync_core::{autostart, files, instance, update};
 use qrcode::render::unicode::Dense1x2;
 use qrcode::QrCode;
 
@@ -21,7 +21,8 @@ clipsync - 端到端加密的剪贴板同步
   clipsync run                           在前台运行
   clipsync install                       登录时自动启动，并立即在后台运行
   clipsync stop                          停止正在运行的实例
-  clipsync uninstall                     取消自动启动并停止";
+  clipsync uninstall                     取消自动启动并停止
+  clipsync update [--check]              更新到最新版本；加 --check 时只检查";
 
 fn main() -> ExitCode {
     match execute() {
@@ -55,7 +56,7 @@ fn execute() -> Result<()> {
         ["run"] => {
             let config = Config::load()?;
             let _guard = instance::acquire(false)?;
-            sync::run(&config, &Default::default(), &clipsync_core::desktop_notify)
+            clipsync_core::run(&config)
         }
         ["run", "--background"] => clipsync_core::run_background(),
         ["install"] => {
@@ -73,6 +74,8 @@ fn execute() -> Result<()> {
             println!("已取消自动启动。配置仍保留在 {}", config_path()?.display());
             Ok(())
         }
+        ["update"] => update(true),
+        ["update", "--check"] => update(false),
         [] | ["help" | "-h" | "--help"] => {
             println!("{USAGE}");
             Ok(())
@@ -114,6 +117,26 @@ fn send(paths: &[&str]) -> Result<()> {
     }
     if failed > 0 {
         bail!("{failed} 个文件未发送");
+    }
+    Ok(())
+}
+
+fn update(install: bool) -> Result<()> {
+    let current = update::current_version();
+    let Some(release) = update::check()? else {
+        println!("已是最新版本 {current}");
+        return Ok(());
+    };
+    println!("有新版本 {}，当前是 {current}", release.version);
+    if !install {
+        return Ok(());
+    }
+    let running = instance::is_running().unwrap_or(false);
+    let program = update::install(&release)?;
+    println!("已更新到 {}", release.version);
+    if running {
+        autostart::start(&program)?;
+        println!("已重新启动后台程序");
     }
     Ok(())
 }

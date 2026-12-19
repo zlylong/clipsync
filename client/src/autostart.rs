@@ -30,7 +30,13 @@ pub fn enable() -> Result<()> {
 pub fn install() -> Result<PathBuf> {
     enable()?;
     let program = background_program()?;
-    let mut command = command(&program);
+    start(&program)?;
+    Ok(program)
+}
+
+/// 在后台运行 `program`，它会取代已在运行的实例。
+pub fn start(program: &Path) -> Result<()> {
+    let mut command = command(program);
     #[cfg(windows)]
     command.arg("--tray");
     #[cfg(unix)]
@@ -45,7 +51,7 @@ pub fn install() -> Result<PathBuf> {
         .stderr(Stdio::null())
         .spawn()
         .with_context(|| format!("无法启动 {}", program.display()))?;
-    Ok(program)
+    Ok(())
 }
 
 #[cfg(windows)]
