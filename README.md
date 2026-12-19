@@ -60,7 +60,7 @@ Android (Kotlin)┘
 
 发布时先修改版本号（Windows 和 Linux 在 `client/Cargo.toml`，Android 在 `android/app/build.gradle.kts`），再推送标签：`windows-v1.2.3`、`linux-v1.2.3` 或 `android-v1.2.3` 只打包并发布那一端，`v1.2.3` 会发布全部三端。自上次发布以来没有改动的客户端会被拒绝发布。
 
-也可以自行编译客户端：`cd client && cargo build --release`，需要 Rust 1.92 以上。
+也可以自行编译客户端：`cd client && cargo build --release`，需要 Rust 1.92 以上。Linux 上还需要 `libgtk-3-dev`、`libwebkit2gtk-4.1-dev` 和 `libdbus-1-dev`，编译后把 `clipsyncw` 改名为 `clipsync-gui`，与 `clipsync` 放在同一目录。
 
 ## 3. 配对
 
@@ -81,19 +81,23 @@ Android (Kotlin)┘
 
 Windows 11 默认把新图标收进 `^` 菜单，把它拖到任务栏上即可一直显示。设置窗口需要 Microsoft Edge WebView2 运行时，Windows 11 通常已自带。
 
-下面的命令行方式在 Windows 上同样可用。
+### Linux
 
-### Linux 或命令行
-
-Debian、Ubuntu 及其衍生版可以安装 deb 包（在下载目录中执行，ARM 设备把 `amd64` 换成 `arm64`）：
+Debian 12、Ubuntu 22.04 及更新的版本可以安装 deb 包（在下载目录中执行，ARM 设备把 `amd64` 换成 `arm64`）：
 
 ```
-sudo apt install ./clipsync_1.2.0_amd64.deb
+sudo apt install ./clipsync_1.3.0_amd64.deb
 ```
 
-其他发行版解压 `tar.gz`，把 `clipsync` 放到 `PATH` 中的固定目录。
+然后在应用菜单中打开 ClipSync，配对方式与 Windows 相同，并打开“登录时自动启动”。关闭窗口后，程序继续在顶栏右侧运行，图标的含义与上表相同，点图标可以打开设置、暂停或退出。
 
-在第一台电脑上生成密钥：
+其他发行版解压 `tar.gz`，把 `clipsync` 和 `clipsync-gui` 放到 `PATH` 中的同一个固定目录。图形界面需要 GTK 3、WebKitGTK（`webkit2gtk-4.1`）和 `libdbus`。配对后执行 `clipsync install`，会加入应用菜单、设置登录时自动启动并立即运行；缺少这些库时，程序在后台以没有界面的方式同步。
+
+Ubuntu 的 GNOME 自带显示顶栏图标的扩展。其他发行版的 GNOME 需要安装 AppIndicator 扩展才会显示图标；没有图标时，从应用菜单打开 ClipSync 即可。
+
+### 命令行
+
+Windows 和 Linux 都可以只用命令行。在第一台电脑上生成密钥：
 
 ```
 clipsync init https://clipsync-relay.<你的子域>.workers.dev
@@ -119,14 +123,14 @@ clipsync install
 
 ## 4. 发送文件和截图
 
-**截图和图片**：在电脑上截图到剪贴板，或复制图片，就会自动同步到其他设备的剪贴板，可以直接粘贴。不需要时可在 Windows 设置窗口中关闭“同步截图和图片”。
+**截图和图片**：在电脑上截图到剪贴板，或复制图片，就会自动同步到其他设备的剪贴板，可以直接粘贴。不需要时可在设置窗口中关闭“同步截图和图片”。
 
 **文件**：发送给所有其他已配对的设备，由它们自动保存。
 
 | 系统 | 发送方式 | 默认存放位置 | 更改位置 |
 | --- | --- | --- | --- |
 | Windows | 右键点文件，选“发送到我的设备（ClipSync）” | `下载\ClipSync` | 设置窗口的“文件”一栏 |
-| Linux | `clipsync send <文件>...` | `下载/ClipSync` | `clipsync folder <路径>` |
+| Linux | 在 GNOME 的“文件”中右键点文件，选“脚本”→“发送到我的设备（ClipSync）”，或执行 `clipsync send <文件>...` | `下载/ClipSync` | 设置窗口的“文件”一栏，或 `clipsync folder <路径>` |
 | Android | 分享文件，选“发送到我的设备” | `下载/ClipSync`（Android 8 和 9 为应用自己的文件夹） | 应用中的“更改存放位置” |
 
 - 单个文件不超过 100 MB，这是 Cloudflare 免费和 Pro 套餐对单次上传的上限。
@@ -137,7 +141,7 @@ clipsync install
 
 ## 5. 断网和离线时
 
-- 复制的内容由中转确认收到后才算发送成功，Windows 设置窗口、日志和 Android 的“已发送”提示都以此为准。5 秒内没有确认（内容较大时会多等一些）就重新连接并重发，不会重复写入。
+- 复制的内容由中转确认收到后才算发送成功，设置窗口、日志和 Android 的“已发送”提示都以此为准。5 秒内没有确认（内容较大时会多等一些）就重新连接并重发，不会重复写入。
 - 离线时复制的文本，以及在电脑上复制的图片，会在恢复连接后发送。只保留最新的一份；如果其他设备在此期间复制了更新的内容，就不再发送旧的。先后顺序按各设备的系统时间判断，所以请保持时间准确。
 - 设备离线时错过的内容会在重连后补收，中转保留 1 小时。
 - 中转不会告诉你某台设备是否已经收到。
@@ -150,10 +154,11 @@ clipsync install
 | 系统 | 更新方式 | 关闭自动检查 |
 | --- | --- | --- |
 | Windows | 在托盘右键菜单或设置窗口底部点“更新到 …”，程序会自动替换并重启 | 设置窗口的“每天检查一次新版本” |
-| Linux | 运行 `clipsync update`；用 deb 安装的会通过 `sudo apt-get` 更新 | 把配置文件 `config.json` 中的 `updates` 改为 `false`，然后重启客户端 |
+| Linux | 在顶栏图标的菜单或设置窗口底部点“更新到 …”，或执行 `clipsync update`；用 deb 安装的会询问管理员密码 | 同上；没有图形界面时，把配置文件 `config.json` 中的 `updates` 改为 `false`，然后重启客户端 |
 | Android | 点通知，或在应用顶部点“更新到 …”，再在系统的安装界面确认 | 应用中的“每天检查一次新版本” |
 
 - 1.0.1 及更早的版本没有这项功能，需要先手动安装一次新版本。
+- Linux 1.2.0 及更早的免安装版（tar.gz）自动更新后还没有图形界面，需要重新下载一次压缩包。deb 安装的不受影响。
 - 查询会让 GitHub 看到你的 IP 地址和客户端版本号，不会发送其他信息。
 - 如果 Fork 了本仓库，请把 `client/src/update.rs` 和 `Updater.kt` 中的地址改成你自己的仓库。
 
@@ -194,6 +199,7 @@ Android 13 以上，每次重启手机或应用后都要重新允许一次，这
 
 ## Linux 的限制
 
+- 在 GNOME 的 Wayland 会话中，程序坞里的图标固定不变，连接状态只显示在顶栏图标上。
 - X11，以及支持 data-control 协议的 Wayland 桌面（如 KDE Plasma、Sway、Hyprland）可以直接使用。
 - 在 Wayland 上每 2 秒检查一次剪贴板中的图片，因此截图可能稍晚才同步。
 - GNOME 的 Wayland 会话不提供该协议，客户端会自动改走 XWayland，不需要安装 GNOME 插件。已在 Ubuntu 26.04（GNOME 50）的容器中测过文本、图片和截图的双向同步：文本不到 1 秒，截图约 2 秒。系统中需要有 `xwayland`，Ubuntu 桌面版默认已安装。
@@ -204,7 +210,7 @@ Android 13 以上，每次重启手机或应用后都要重新允许一次，这
 - 文本、图片和文件（包括文件名）都用 AES-256-GCM 加密。加密密钥和连接令牌由 HKDF-SHA256 分别派生，Worker 只见到令牌和密文，无法解密。Cloudflare 仍能看到连接的 IP、时间和内容大小。
 - 为了让刚上线的设备补收，Worker 会把最近一条密文保留 1 小时。可在 `wrangler.jsonc` 中修改 `CLIP_TTL_SECONDS`，设为 `"0"` 则不保存。图片和文件的密文默认也保留 1 小时，由 `FILE_TTL_SECONDS` 控制，设为 `"0"` 则禁用图片和文件传输。
 - 收到的文件来自你自己的设备，但不会经过病毒扫描，打开前请自行确认。
-- 带有“不要记录”标记的内容不会自动发送（Windows 和 Android）。Linux 客户端无法识别这种标记，**从密码管理器复制的密码会被同步**。
+- 带有“不要记录”标记的内容不会自动发送（Windows 和 Android）。Linux 客户端无法识别这种标记，只会跳过 ClipSync 的配对链接，**从密码管理器复制的密码会被同步**。
 - 如果某台设备丢失，请在一台电脑上执行 `clipsync init <地址> --force` 生成新密钥，再重新配对所有设备。
 
 默认情况下，知道 Worker 地址的人都能用它中转自己的数据（看不到你的内容，但会占用你的额度）。要只允许自己使用，先执行 `clipsync room` 得到房间 ID，再到 `worker/` 目录执行：

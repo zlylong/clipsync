@@ -19,9 +19,9 @@ pub enum Read {
 /// 剪贴板中的图片，逐行排列的 RGBA 像素。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Image {
-    width: usize,
-    height: usize,
-    pixels: Vec<u8>,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) pixels: Vec<u8>,
 }
 
 impl Image {
