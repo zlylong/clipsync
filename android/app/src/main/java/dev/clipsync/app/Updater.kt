@@ -19,8 +19,8 @@ import okhttp3.Response
 import org.json.JSONException
 import org.json.JSONObject
 
-/** 一个新版本，内容来自发布时生成的 update.json。 */
-data class Release(val version: String, val sha256: String) {
+/** 一个新版本，内容来自发布时由 scripts/clients.py 生成的文件。[tag] 是所在的发布页。 */
+data class Release(val version: String, val tag: String, val sha256: String) {
     fun isNewerThan(current: String): Boolean {
         val (ours, theirs) = parts(current) to parts(version)
         for (index in theirs.indices) {
@@ -30,17 +30,21 @@ data class Release(val version: String, val sha256: String) {
     }
 
     fun toJson(): String =
-        JSONObject().put("version", version).put("files", JSONObject().put(Updater.APK, sha256)).toString()
+        JSONObject().put("version", version).put("tag", tag)
+            .put("files", JSONObject().put(Updater.APK, sha256)).toString()
 
     companion object {
         /** 内容无法识别，或者其中没有 APK 时抛出 JSONException。 */
         fun parse(text: String): Release = JSONObject(text).run {
             val version = getString("version")
             parts(version)
-            Release(version, getJSONObject("files").getString(Updater.APK))
+            // 标签会用在下载地址中，所以只接受固定的写法。
+            val tag = getString("tag")
+            if (tag != "v$version" && tag != "android-v$version") throw JSONException("bad tag $tag")
+            Release(version, tag, getJSONObject("files").getString(Updater.APK))
         }
 
-        /** 版本号会用在下载地址中，所以只接受“数字.数字.数字”。 */
+        /** 只接受“数字.数字.数字”。 */
         private fun parts(version: String): List<Int> {
             if (!Regex("""\d{1,9}\.\d{1,9}\.\d{1,9}""").matches(version)) throw JSONException("bad version $version")
             return version.split('.').map(String::toInt)
@@ -110,7 +114,7 @@ object Updater {
     fun check(context: Context, failed: () -> Unit = {}, done: (Release?) -> Unit) {
         val app = context.applicationContext
         run(Work.CHECKING, failed) {
-            val text = get(app, "$RELEASES/latest/download/update.json") { it.body?.string().orEmpty() }
+            val text = get(app, "$RELEASES/download/updates/android.json") { it.body?.string().orEmpty() }
             val release = Release.parse(text)
             return@run {
                 Prefs(app).release = release.toJson()
@@ -129,7 +133,7 @@ object Updater {
             folder.mkdirs()
             val file = File(folder, "clipsync-${release.version}.apk")
             val digest = MessageDigest.getInstance("SHA-256")
-            get(app, "$RELEASES/download/v${release.version}/$APK") { response ->
+            get(app, "$RELEASES/download/${release.tag}/$APK") { response ->
                 val body = response.body ?: throw IOException("empty response")
                 val size = body.contentLength()
                 var received = 0L

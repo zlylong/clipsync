@@ -3,7 +3,8 @@ name: CI
 on:
   push:
     branches: [main]
-    tags: ["v*"]
+    # 各端分开发布；v* 表示三端一起发布。
+    tags: ["windows-v*", "linux-v*", "android-v*", "v*"]
   pull_request:
   workflow_dispatch:
 
@@ -14,8 +15,28 @@ env:
   WRANGLER_SEND_METRICS: "false"
 
 jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    outputs:
+      worker: ${{ steps.plan.outputs.worker }}
+      linux: ${{ steps.plan.outputs.linux }}
+      android: ${{ steps.plan.outputs.android }}
+      builds: ${{ steps.plan.outputs.builds }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: plan
+        shell: bash
+        run: python3 scripts/clients.py plan | tee -a "$GITHUB_OUTPUT"
+        env:
+          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
+
   worker:
     name: Worker
+    needs: plan
+    if: needs.plan.outputs.worker == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -36,16 +57,13 @@ jobs:
 
   client:
     name: Client (${{ matrix.name }})
+    needs: plan
+    if: needs.plan.outputs.builds != '[]'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # 用较旧的 Ubuntu 构建，以兼容更多发行版的 glibc。
-          - { name: linux-x64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, native: true, deb: amd64 }
-          - { name: linux-arm64, os: ubuntu-22.04, target: aarch64-unknown-linux-gnu, native: false, deb: arm64 }
-          - { name: windows-x64, os: windows-latest, target: x86_64-pc-windows-msvc, native: true }
-          - { name: windows-arm64, os: windows-latest, target: aarch64-pc-windows-msvc, native: false }
+        include: ${{ fromJSON(needs.plan.outputs.builds) }}
     defaults:
       run:
         shell: bash
@@ -90,7 +108,8 @@ jobs:
 
   e2e:
     name: End to end
-    needs: client
+    needs: [plan, client]
+    if: needs.plan.outputs.linux == 'true'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -113,6 +132,8 @@ jobs:
 
   android:
     name: Android
+    needs: plan
+    if: needs.plan.outputs.android == 'true'
     runs-on: ubuntu-latest
     env:
       KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -148,8 +169,9 @@ jobs:
 
   release:
     name: Release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [worker, client, e2e, android]
+    needs: [plan, client, e2e, android]
+    # 没有改动的客户端会被跳过，这不影响其他客户端的发布。
+    if: startsWith(github.ref, 'refs/tags/') && !failure() && !cancelled()
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -159,12 +181,7 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Check that the tag matches the version of the clients
-        run: |
-          version=${GITHUB_REF_NAME#v}
-          grep -qx "version = \"$version\"" client/Cargo.toml
-          grep -q "versionName = \"$version\"" android/app/build.gradle.kts
-      - run: bash scripts/update-manifest.sh dist "${GITHUB_REF_NAME#v}"
-      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --generate-notes
+      - run: python3 scripts/clients.py publish "$GITHUB_REF_NAME" dist
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

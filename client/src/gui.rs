@@ -30,7 +30,12 @@ use crate::update::{self, Release};
 use crate::{autostart, balloon, explorer, files, instance, signal, sync};
 
 const PAGE: &str = include_str!("../ui/settings.html");
-const WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(460.0, 880.0);
+/// 默认为单栏；屏幕放不下时改用较宽的两栏。
+const TALL_WINDOW: LogicalSize<f64> = LogicalSize::new(460.0, 880.0);
+const WIDE_WINDOW: LogicalSize<f64> = LogicalSize::new(860.0, 600.0);
+const SMALLEST_WINDOW: LogicalSize<f64> = LogicalSize::new(340.0, 320.0);
+/// 标题栏和任务栏占用的高度。
+const SCREEN_MARGIN: f64 = 100.0;
 const TRAY_ICON_SIZE: u32 = 32;
 const WINDOW_ICON_SIZE: u32 = 64;
 const MAX_DEVICE_NAME: usize = 40;
@@ -294,7 +299,7 @@ fn run_with(guard: instance::Guard, tray_only: bool) -> Result<()> {
                     app.show(target);
                 }
             }
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => app.settings = None,
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => app.close_settings(),
             Event::UserEvent(UserEvent::Quit) => app.quit(control_flow),
             Event::UserEvent(UserEvent::Show) => app.show(target),
             Event::UserEvent(UserEvent::SendQueued) => app.send_queued(target),
@@ -711,17 +716,16 @@ impl App {
     }
 
     fn open_settings(&mut self, target: &EventLoopWindowTarget<UserEvent>) -> Result<SettingsWindow> {
-        // 屏幕较矮时缩短窗口，页面内可以滚动。
-        let mut size = WINDOW_SIZE;
-        if let Some(monitor) = target.primary_monitor() {
-            let available = monitor.size().to_logical::<f64>(monitor.scale_factor()).height;
-            size.height = size.height.min(available - 100.0);
-        }
+        let screen = target
+            .primary_monitor()
+            .map(|monitor| monitor.size().to_logical::<f64>(monitor.scale_factor()));
+        let saved = WindowState::load();
+        let size = window_size(saved.as_ref(), screen);
         let window = WindowBuilder::new()
             .with_title("ClipSync")
             .with_inner_size(size)
-            .with_resizable(false)
-            .with_maximizable(false)
+            .with_min_inner_size(SMALLEST_WINDOW)
+            .with_maximized(saved.is_some_and(|saved| saved.maximized))
             .with_visible(false)
             .build(target)?;
         let proxy = self.proxy.clone();
@@ -737,6 +741,14 @@ impl App {
             .with_browser_accelerator_keys(false)
             .build(&window)?;
         Ok(SettingsWindow { webview, window, ready: false })
+    }
+
+    /// 关闭窗口，并记住它的大小。
+    fn close_settings(&mut self) {
+        let Some(settings) = self.settings.take() else { return };
+        if let Err(error) = WindowState::of(&settings.window).save() {
+            log(format!("无法保存窗口大小：{error:#}"));
+        }
     }
 
     fn menu(
@@ -763,7 +775,7 @@ impl App {
 
     fn quit(&mut self, control_flow: &mut ControlFlow) {
         self.stop_sync();
-        self.settings = None;
+        self.close_settings();
         self.tray = None; // 立即移除图标，不留残影。
         *control_flow = ControlFlow::Exit;
     }
@@ -931,6 +943,61 @@ impl App {
     }
 }
 
+/// 设置窗口的大小，重新打开时恢复。
+#[derive(Serialize, Deserialize)]
+struct WindowState {
+    width: f64,
+    height: f64,
+    maximized: bool,
+}
+
+impl WindowState {
+    fn path() -> Result<PathBuf> {
+        Ok(cache_dir()?.with_file_name("window.json"))
+    }
+
+    fn load() -> Option<Self> {
+        serde_json::from_slice(&std::fs::read(Self::path().ok()?).ok()?).ok()
+    }
+
+    fn of(window: &Window) -> Self {
+        let maximized = window.is_maximized();
+        let size = window.inner_size().to_logical::<f64>(window.scale_factor());
+        // 最大化或最小化时，窗口当前的大小没有意义，保留之前记住的。
+        let normal = !maximized && !window.is_minimized();
+        let previous = Self::load().filter(|_| !normal);
+        let (width, height) = match previous {
+            Some(previous) => (previous.width, previous.height),
+            None if normal => (size.width, size.height),
+            None => (0.0, 0.0),
+        };
+        Self { width, height, maximized }
+    }
+
+    fn save(&self) -> Result<()> {
+        Ok(std::fs::write(Self::path()?, serde_json::to_vec(self)?)?)
+    }
+}
+
+/// 打开窗口时的大小，不超出屏幕。
+fn window_size(saved: Option<&WindowState>, screen: Option<LogicalSize<f64>>) -> LogicalSize<f64> {
+    let fits = |size: LogicalSize<f64>| {
+        screen.is_none_or(|s| size.width <= s.width && size.height <= s.height - SCREEN_MARGIN)
+    };
+    let mut size = match saved {
+        Some(saved) if saved.width > 0.0 => LogicalSize::new(saved.width, saved.height),
+        _ if fits(TALL_WINDOW) || !fits(WIDE_WINDOW) => TALL_WINDOW,
+        _ => WIDE_WINDOW,
+    };
+    if let Some(screen) = screen {
+        size.width = size.width.min(screen.width);
+        size.height = size.height.min(screen.height - SCREEN_MARGIN);
+    }
+    size.width = size.width.max(SMALLEST_WINDOW.width);
+    size.height = size.height.max(SMALLEST_WINDOW.height);
+    size
+}
+
 impl SettingsWindow {
     fn reveal(&self) {
         self.window.set_visible(true);
@@ -990,5 +1057,24 @@ pub fn message_box(text: &str) {
     // SAFETY: 两个字符串都以 NUL 结尾，且在调用期间有效。
     unsafe {
         MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_ICONWARNING);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_fits_the_screen() {
+        let open = |saved: Option<(f64, f64)>, width, height| {
+            let saved = saved.map(|(width, height)| WindowState { width, height, maximized: false });
+            window_size(saved.as_ref(), Some(LogicalSize::new(width, height)))
+        };
+        assert_eq!(open(None, 1920.0, 1080.0), TALL_WINDOW);
+        assert_eq!(open(None, 1280.0, 720.0), WIDE_WINDOW); // 1080p 屏幕放大到 150%
+        assert_eq!(open(None, 800.0, 600.0), LogicalSize::new(460.0, 500.0));
+        assert_eq!(open(Some((700.0, 500.0)), 1920.0, 1080.0), LogicalSize::new(700.0, 500.0));
+        assert_eq!(open(Some((1800.0, 900.0)), 1280.0, 720.0), LogicalSize::new(1280.0, 620.0));
+        assert_eq!(open(Some((0.0, 0.0)), 1920.0, 1080.0), TALL_WINDOW); // 只在最大化时关闭过
     }
 }

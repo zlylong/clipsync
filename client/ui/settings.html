@@ -23,7 +23,7 @@
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
   body {
-    margin: 0; padding: 20px; background: var(--page); color: var(--text);
+    max-width: 1040px; margin: 0 auto; padding: 20px; background: var(--page); color: var(--text);
     font: 14px/1.5 "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
     cursor: default; user-select: none;
   }
@@ -32,6 +32,9 @@
   p { margin: 0; }
   .muted { color: var(--muted); }
   .small { font-size: 12px; }
+  /* 窗口够宽时分两栏；同一行的两栏行数相同。 */
+  .sections { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); column-gap: 20px; }
+  .sections > * { min-width: 0; }
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
 
   button, input { font: inherit; color: inherit; }
@@ -65,9 +68,9 @@
   #folder { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .row > span + button, .row > button + button { margin-left: -8px; }
 
-  .row { display: flex; align-items: center; gap: 16px; min-height: 48px; padding: 8px 14px; }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; min-height: 48px; padding: 8px 14px; }
   .row + .row { border-top: 1px solid var(--line); }
-  .row > span { flex: 1; min-width: 0; }
+  .row > span { flex: 1 1 140px; min-width: 0; }
   .row input[type=text] { width: 190px; }
   input[type=checkbox] {
     appearance: none; flex: none; width: 40px; height: 20px; margin: 0; border-radius: 10px;
@@ -85,7 +88,7 @@
   .setup h2 { margin: 0; }
   .inline { display: flex; gap: 8px; }
   button.link.available { color: var(--accent); font-weight: 600; }
-  footer { display: flex; justify-content: space-between; align-items: center; margin-top: 16px; }
+  footer { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; margin-top: 16px; }
 
   #notice {
     position: fixed; inset: auto 20px 16px; width: auto; margin: 0; border: 0; padding: 10px 14px; border-radius: 6px;
@@ -97,7 +100,7 @@
   }
   dialog::backdrop { background: #0008; }
   dialog h1 { font-size: 16px; margin-bottom: 6px; }
-  #qr { display: block; width: 232px; height: 232px; margin: 16px auto; background: #fff; border-radius: 6px; }
+  #qr { display: block; width: min(232px, 100%); aspect-ratio: 1; margin: 16px auto; background: #fff; border-radius: 6px; }
   .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
@@ -125,37 +128,44 @@
     <div id="detail" class="card small" hidden></div>
     <p id="last" class="muted small"></p>
 
-    <h2>同步</h2>
-    <div class="card">
-      <label class="row"><span>发送本机复制的内容</span><input type="checkbox" data-name="send"></label>
-      <label class="row"><span>接收其他设备的内容</span><input type="checkbox" data-name="receive"></label>
-      <label class="row"><span>同步截图和图片</span><input type="checkbox" data-name="images"></label>
-    </div>
-
-    <h2>文件</h2>
-    <div class="card">
-      <label class="row"><span>在文件右键菜单中显示“发送到我的设备”</span><input type="checkbox" data-name="menu"></label>
-      <div class="row">
-        <span>收到的文件存放在<span id="folder" class="muted small"></span></span>
-        <button id="open-folder">打开</button><button id="choose-folder">更改</button>
-      </div>
-    </div>
-
-    <h2>本机</h2>
-    <div class="card">
-      <label class="row"><span>登录时自动启动</span><input type="checkbox" data-name="autostart"></label>
-      <label class="row"><span>每天检查一次新版本</span><input type="checkbox" data-name="updates"></label>
-      <label class="row"><span>设备名称</span><input type="text" id="device" maxlength="40" spellcheck="false"></label>
-    </div>
-
-    <h2>其他设备</h2>
-    <div class="card">
-      <div class="row"><span>用手机扫码，或把链接发给另一台电脑</span><button id="share">添加设备</button></div>
-      <div class="row"><span>不再与现有设备同步</span><button id="unpair" class="danger">解除配对</button></div>
+    <div class="sections">
+      <section>
+        <h2>同步</h2>
+        <div class="card">
+          <label class="row"><span>发送本机复制的内容</span><input type="checkbox" data-name="send"></label>
+          <label class="row"><span>接收其他设备的内容</span><input type="checkbox" data-name="receive"></label>
+          <label class="row"><span>同步截图和图片</span><input type="checkbox" data-name="images"></label>
+        </div>
+      </section>
+      <section>
+        <h2>本机</h2>
+        <div class="card">
+          <label class="row"><span>登录时自动启动</span><input type="checkbox" data-name="autostart"></label>
+          <label class="row"><span>每天检查一次新版本</span><input type="checkbox" data-name="updates"></label>
+          <label class="row"><span>设备名称</span><input type="text" id="device" maxlength="40" spellcheck="false"></label>
+        </div>
+      </section>
+      <section>
+        <h2>文件</h2>
+        <div class="card">
+          <label class="row"><span>在文件右键菜单中显示“发送到我的设备”</span><input type="checkbox" data-name="menu"></label>
+          <div class="row">
+            <span>收到的文件存放在<span id="folder" class="muted small"></span></span>
+            <button id="open-folder">打开</button><button id="choose-folder">更改</button>
+          </div>
+        </div>
+      </section>
+      <section>
+        <h2>其他设备</h2>
+        <div class="card">
+          <div class="row"><span>用手机扫码，或把链接发给另一台电脑</span><button id="share">添加设备</button></div>
+          <div class="row"><span>不再与现有设备同步</span><button id="unpair" class="danger">解除配对</button></div>
+        </div>
+      </section>
     </div>
   </main>
 
-  <main id="unpaired" hidden>
+  <main id="unpaired" class="sections" hidden>
     <form class="card setup" id="join">
       <h2>加入已有设备</h2>
       <p class="muted small">在已配对的设备上点“添加设备”，把配对链接粘贴到这里。</p>

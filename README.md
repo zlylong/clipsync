@@ -47,7 +47,9 @@ Android (Kotlin)┘
 
 ## 2. 获取客户端
 
-在仓库的 **Releases** 页面下载；每次推送到 `main` 后的最新构建，也可以在 GitHub Actions 的 **CI** 运行结果里下载：
+打开 [最新版本](https://github.com/zlylong/clipsync/releases/latest)，里面列出了每一端的最新安装包。各端分开发布，没有改动的不会重新发布，所以版本号可以不同，不影响互相同步。
+
+`main` 上的最新构建也可以在 GitHub Actions 的 **CI** 运行结果里下载，只包含那次有改动的客户端：
 
 | 产物 | 适用 |
 | --- | --- |
@@ -56,7 +58,7 @@ Android (Kotlin)┘
 | `clipsync-windows-arm64` | ARM 版 Windows 11 |
 | `clipsync-android` | Android APK |
 
-推送 `v1.1.0` 这样的标签，会自动创建包含以上文件的 GitHub Release。
+发布时先修改版本号（Windows 和 Linux 在 `client/Cargo.toml`，Android 在 `android/app/build.gradle.kts`），再推送标签：`windows-v1.2.3`、`linux-v1.2.3` 或 `android-v1.2.3` 只打包并发布那一端，`v1.2.3` 会发布全部三端。自上次发布以来没有改动的客户端会被拒绝发布。
 
 也可以自行编译客户端：`cd client && cargo build --release`，需要 Rust 1.92 以上。
 
@@ -86,7 +88,7 @@ Windows 11 默认把新图标收进 `^` 菜单，把它拖到任务栏上即可�
 Debian、Ubuntu 及其衍生版可以安装 deb 包（在下载目录中执行，ARM 设备把 `amd64` 换成 `arm64`）：
 
 ```
-sudo apt install ./clipsync_1.1.0_amd64.deb
+sudo apt install ./clipsync_1.2.0_amd64.deb
 ```
 
 其他发行版解压 `tar.gz`，把 `clipsync` 放到 `PATH` 中的固定目录。

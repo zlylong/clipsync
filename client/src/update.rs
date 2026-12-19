@@ -23,10 +23,15 @@ const RETRY_AFTER: Duration = Duration::from_secs(6 * 3600);
 const MAX_MANIFEST: u64 = 100_000;
 const MAX_DOWNLOAD: u64 = 100_000_000;
 
-/// 一个新版本，内容来自发布时生成的 update.json。
+/// 各端分开发布，只检查本端的版本。
+const CLIENT: &str = if cfg!(windows) { "windows" } else { "linux" };
+
+/// 一个新版本，内容来自发布时由 scripts/clients.py 生成的文件。
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Release {
     pub version: String,
+    /// 所在的发布页，单独发布时带有客户端的名称。
+    tag: String,
     /// 文件名和它的 SHA-256。
     files: HashMap<String, String>,
 }
@@ -41,17 +46,23 @@ fn releases_url() -> String {
 
 /// 查询最新版本；已是最新时返回 None。
 pub fn check() -> Result<Option<Release>> {
-    let manifest = fetch(&format!("{}/latest/download/update.json", releases_url()), MAX_MANIFEST)
-        .context("无法查询新版本")?;
+    let url = format!("{}/download/updates/{CLIENT}.json", releases_url());
+    let manifest = fetch(&url, MAX_MANIFEST).context("无法查询新版本")?;
     newer(&manifest, current_version())
 }
 
 fn newer(manifest: &[u8], current: &str) -> Result<Option<Release>> {
     let release: Release = serde_json::from_slice(manifest).context("无法识别的版本信息")?;
-    Ok((parse_version(&release.version)? > parse_version(current)?).then_some(release))
+    let newer = parse_version(&release.version)? > parse_version(current)?;
+    // 标签会用在下载地址中，所以只接受固定的写法。
+    let tag = format!("v{}", release.version);
+    if release.tag != tag && release.tag != format!("{CLIENT}-{tag}") {
+        bail!("无法识别的标签 {}", release.tag);
+    }
+    Ok(newer.then_some(release))
 }
 
-/// 版本号会用在下载地址中，所以只接受“数字.数字.数字”。
+/// 只接受“数字.数字.数字”。
 fn parse_version(text: &str) -> Result<[u32; 3]> {
     let parts: Option<Vec<u32>> = text
         .split('.')
@@ -124,7 +135,7 @@ fn architecture(x86_64: &'static str) -> Result<&'static str> {
 impl Release {
     fn download(&self, name: &str, folder: &Path) -> Result<PathBuf> {
         let expected = self.files.get(name).with_context(|| format!("新版本中没有 {name}"))?;
-        let url = format!("{}/download/v{}/{name}", releases_url(), self.version);
+        let url = format!("{}/download/{}/{name}", releases_url(), self.tag);
         let data = fetch(&url, MAX_DOWNLOAD).with_context(|| format!("无法下载 {name}"))?;
         if hex(&Sha256::digest(&data)) != *expected {
             bail!("{name} 校验失败，没有安装");
@@ -294,14 +305,30 @@ impl Drop for TemporaryFolder {
 mod tests {
     use super::*;
 
+    fn manifest(version: &str, tag: &str) -> String {
+        format!(r#"{{"version":"{version}","tag":"{tag}","files":{{"a":"b"}}}}"#)
+    }
+
     #[test]
     fn compares_versions_as_numbers() {
-        let manifest = |version: &str| format!(r#"{{"version":"{version}","files":{{"a":"b"}}}}"#);
-        let found = |version: &str| newer(manifest(version).as_bytes(), "1.9.3").unwrap().is_some();
+        let found = |version: &str| {
+            let manifest = manifest(version, &format!("v{version}"));
+            newer(manifest.as_bytes(), "1.9.3").unwrap().is_some()
+        };
         assert!(found("1.10.0") && found("2.0.0") && found("1.9.4"));
         assert!(!found("1.9.3") && !found("1.9.2") && !found("0.99.99"));
         for version in ["1.10", "1.10.0.1", "v1.10.0", "1.+1.0", "1..0", "1.10.0/../x", ""] {
-            assert!(newer(manifest(version).as_bytes(), "1.9.3").is_err(), "{version}");
+            let manifest = manifest(version, &format!("v{version}"));
+            assert!(newer(manifest.as_bytes(), "1.9.3").is_err(), "{version}");
+        }
+    }
+
+    #[test]
+    fn accepts_only_its_own_tags() {
+        let check = |tag: &str| newer(manifest("2.0.0", tag).as_bytes(), "1.9.3");
+        assert!(check("v2.0.0").is_ok() && check(&format!("{CLIENT}-v2.0.0")).is_ok());
+        for tag in ["android-v2.0.0", "v2.0.1", "../v2.0.0", "v2.0.0/../x", ""] {
+            assert!(check(tag).is_err(), "{tag}");
         }
     }
 }

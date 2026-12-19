@@ -6,8 +6,8 @@ import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class ReleaseTest {
-    private fun manifest(version: String, file: String = Updater.APK) =
-        """{"version":"$version","files":{"$file":"abc"}}"""
+    private fun manifest(version: String, file: String = Updater.APK, tag: String = "v$version") =
+        """{"version":"$version","tag":"$tag","files":{"$file":"abc"}}"""
 
     @Test
     fun comparesVersionsAsNumbers() {
@@ -26,11 +26,14 @@ class ReleaseTest {
             assertThrows(version, JSONException::class.java) { Release.parse(manifest(version)) }
         }
         assertThrows(JSONException::class.java) { Release.parse(manifest("2.0.0", "other.apk")) }
+        for (tag in listOf("windows-v2.0.0", "v2.0.1", "../v2.0.0", "")) {
+            assertThrows(tag, JSONException::class.java) { Release.parse(manifest("2.0.0", tag = tag)) }
+        }
     }
 
     @Test
     fun survivesBeingStored() {
-        val release = Release("1.2.3", "abc")
+        val release = Release("1.2.3", "android-v1.2.3", "abc")
         assertEquals(release, Release.parse(release.toJson()))
     }
 }

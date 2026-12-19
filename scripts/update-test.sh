@@ -8,7 +8,9 @@ bin=$(realpath "$1")
 root=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 python=$(command -v python3 || command -v python)
-release=$tmp/www/download/v99.0.0
+[ "${OS:-}" = Windows_NT ] && client=windows || client=linux
+release=$tmp/www/download/$client-v99.0.0
+manifest=$tmp/www/download/updates/$client.json
 app=$tmp/app
 pids=()
 export CLIPSYNC_CONFIG_DIR=$tmp/config CLIPSYNC_RELEASES_URL=http://127.0.0.1:8790
@@ -43,9 +45,8 @@ wait_for() { # <说明> <命令...>：最多等 60 秒
   exit 1
 }
 publish() { # <版本号>
-  mkdir -p "$tmp/www/latest/download"
-  bash "$root/scripts/update-manifest.sh" "$release" "$1"
-  mv "$release/update.json" "$tmp/www/latest/download/"
+  mkdir -p "$(dirname "$manifest")"
+  "$python" "$root/scripts/clients.py" manifest "$client-v$1" "$client" "$release" > "$manifest"
 }
 says() { # <预期输出> <命令...>
   local expected=$1
@@ -99,7 +100,7 @@ check "already the latest version" says "已是最新版本 $current" "$app/$nam
 publish 99.0.0
 check "a new version is found" says "有新版本 99.0.0，当前是 $current" "$app/$name" update --check
 
-sed -i -E 's/[0-9a-f]{60}/&x/; s/([0-9a-f]{60}x[0-9a-f]{3})[0-9a-f]/\1/' "$tmp/www/latest/download/update.json"
+sed -i -E 's/[0-9a-f]{60}/&x/; s/([0-9a-f]{60}x[0-9a-f]{3})[0-9a-f]/\1/' "$manifest"
 check "a damaged download is rejected" says "校验失败，没有安装" "$app/$name" update
 check "nothing was replaced" untouched
 
