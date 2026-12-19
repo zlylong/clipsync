@@ -1075,6 +1075,11 @@ fn window_size(saved: Option<&WindowState>, screen: Option<LogicalSize<f64>>) ->
 
 impl SettingsWindow {
     fn reveal(&self) {
+        // GNOME 不让程序自行把已打开的窗口带到前面，只会弹出一条通知；重新显示窗口则可以。
+        #[cfg(not(windows))]
+        if self.window.is_visible() && !self.window.is_focused() {
+            self.window.set_visible(false);
+        }
         self.window.set_visible(true);
         self.window.set_minimized(false);
         self.window.set_focus();
