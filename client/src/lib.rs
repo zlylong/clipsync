@@ -42,9 +42,9 @@ pub fn desktop_notify(event: sync::Event) {
 }
 
 fn notify_send(title: &str, body: &str) {
-    // desktop-entry 让桌面把通知归到应用菜单中的 ClipSync。
-    let options = ["-a", "ClipSync", "-i", "clipsync", "-h", "string:desktop-entry:clipsync"];
-    let _ = autostart::command("notify-send").args(options).args(["--", title, body]).output();
+    // 不加 desktop-entry：那样 GNOME 会在 notify-send 退出时立即撤回通知。
+    let options = ["-a", "ClipSync", "-i", "clipsync", "--", title, body];
+    let _ = autostart::command("notify-send").args(options).output();
 }
 
 /// 命令行版本的同步：运行期间每天检查一次新版本。
