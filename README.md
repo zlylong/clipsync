@@ -27,6 +27,8 @@ Android (Kotlin)┘
 
 之后每次推送到 `main` 都会自动部署。
 
+如果仓库是公开的，请改用方式 B：Cloudflare 会在每个提交上留下构建链接，其中含有你的账户 ID，任何人都能看到。
+
 ### 方式 B：用 GitHub Actions 部署
 
 在仓库的 **Settings → Secrets and variables → Actions** 中添加：
@@ -34,6 +36,8 @@ Android (Kotlin)┘
 - Variable：`DEPLOY_WITH_ACTIONS` = `true`
 - Secret：`CLOUDFLARE_API_TOKEN`（用“Edit Cloudflare Workers”模板创建）
 - Secret：`CLOUDFLARE_ACCOUNT_ID`
+
+之后推送到 `main` 的 Worker 改动会自动部署；第一次可以在 Actions 页面手动运行 **Deploy Worker**。
 
 ### 检查与域名
 
