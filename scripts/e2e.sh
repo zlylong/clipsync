@@ -133,4 +133,104 @@ CLIPSYNC_CONFIG_DIR="$tmp/d" "$bin" folder "$tmp/d/files" > /dev/null
 start_display :94
 start_client d :94
 wait_for "late joiner receives earlier files" cmp "$tmp/报告 v1.bin" "$tmp/d/files/报告 v1.bin"
+
+# ---- 离线与断网 ----
+# e 经由一个可以断开的本地代理连接中转，f 直接连接。以下各项互不影响，全部执行完再报告。
+failed=0
+expect() { wait_for "$@" || failed=1; }
+refute() { # <说明> <命令...>
+  local what=$1
+  shift
+  if "$@" > /dev/null 2>&1; then echo "FAILED: $what" >&2; failed=1; else echo "ok: $what"; fi
+}
+proxy_up() {
+  node -e '
+    const net = require("net"), live = new Set();
+    net.createServer((client) => {
+      const relay = net.connect(8787, "127.0.0.1"), pair = [client, relay];
+      client.pipe(relay); relay.pipe(client); live.add(pair);
+      const end = () => { client.destroy(); relay.destroy(); live.delete(pair); };
+      for (const side of pair) side.on("error", end).on("close", end);
+    }).listen(8788, "127.0.0.1");
+    // 已有的连接不断开，但不再传递任何数据；新连接正常。
+    process.on("SIGUSR2", () => {
+      for (const [client, relay] of live) {
+        client.unpipe(relay); relay.unpipe(client); client.resume(); relay.resume();
+      }
+    });' &
+  proxy=$!
+  pids+=($proxy)
+  wait_for "proxy is up" curl -sf http://127.0.0.1:8788/
+}
+go_offline() {
+  kill "$proxy"
+  wait_for "e is offline" grep -q 连接断开 "$tmp/e.log"
+}
+restart_e() { # 重新启动，重试间隔随之复原
+  if [ -n "${e:-}" ]; then kill "$e"; wait "$e" 2> /dev/null || true; fi
+  start_client e :95
+  e=${pids[-1]}
+}
+sent_by_e() { [ "$(grep -c '发送 ' "$tmp/e.log")" = "$1" ]; }
+
+link=$(CLIPSYNC_CONFIG_DIR="$tmp/f" "$bin" init http://127.0.0.1:8787 | grep '^clipsync://')
+CLIPSYNC_CONFIG_DIR="$tmp/e" "$bin" pair "${link/8787/8788}"
+start_display :95
+start_display :96
+proxy_up
+start_client f :96
+restart_e
+copy :95 "before going offline"
+expect "through the proxy: e -> f" has :96 "before going offline"
+
+echo "== an older offline copy must not replace a newer one"
+go_offline
+copy :95 "older, copied offline"
+sleep 2
+copy :96 "newer, copied online"
+sleep 2
+proxy_up
+expect "e receives the newer clip" has :95 "newer, copied online"
+sleep 3
+expect "f keeps the newer clip" has :96 "newer, copied online"
+
+echo "== an offline copy is sent later, and only then reported as sent"
+restart_e
+go_offline
+copy :95 "only copied offline"
+sleep 2
+expect "nothing is reported as sent while offline" sent_by_e 0
+proxy_up
+expect "offline copy arrives" has :96 "only copied offline"
+expect "then it is reported as sent" sent_by_e 1
+
+echo "== the connection is dead, but nobody noticed"
+restart_e
+kill -USR2 "$proxy"
+copy :95 "into a dead connection"
+expect "arrives after a quick reconnect" has :96 "into a dead connection"
+expect "reported as sent once" sent_by_e 1
+
+echo "== an image copied offline"
+restart_e
+go_offline
+DISPLAY=:95 xclip -selection clipboard -t image/png -i "$tmp/shot.png" > /dev/null 2>&1
+sleep 18
+proxy_up
+expect "offline image arrives" same_image :96 "$tmp/shot.png"
+
+echo "== text copied after an offline image replaces it"
+restart_e
+go_offline
+convert -size 300x200 plasma:fractal -depth 8 "$tmp/old.png"
+DISPLAY=:95 xclip -selection clipboard -t image/png -i "$tmp/old.png" > /dev/null 2>&1
+sleep 3
+copy :95 "text after offline image"
+sleep 1
+proxy_up
+expect "the text arrives" has :96 "text after offline image"
+sleep 16
+expect "the text stays" has :96 "text after offline image"
+refute "the image is not sent any more" grep -q 发送图片 "$tmp/e.log"
+[ "$failed" = 0 ]
 echo "all good"
