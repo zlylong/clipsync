@@ -25,7 +25,7 @@ Architecture: $arch
 Maintainer: zlylong <16534456+zlylong@users.noreply.github.com>
 Installed-Size: $(du -sk "$tmp/usr" | cut -f1)
 Depends: libc6 (>= $glibc), libgcc-s1, libgtk-3-0, libwebkit2gtk-4.1-0, libdbus-1-3
-Recommends: libnotify-bin, pkexec | policykit-1, xdg-utils
+Recommends: libnotify-bin, pkexec | policykit-1
 Section: utils
 Priority: optional
 Homepage: https://github.com/zlylong/clipsync
