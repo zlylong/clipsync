@@ -40,7 +40,8 @@ class MainActivity : Activity() {
         findViewById<Button>(R.id.send).setOnClickListener { sendClipboard() }
         findViewById<Button>(R.id.battery).setOnClickListener { requestBatteryExemption() }
 
-        findViewById<Button>(R.id.update).setOnClickListener { update() }
+        findViewById<Button>(R.id.install).setOnClickListener { installUpdate() }
+        findViewById<Button>(R.id.update).setOnClickListener { checkForUpdate() }
         findViewById<TextView>(R.id.version).text = getString(R.string.version, Updater.currentVersion(this))
         findViewById<Switch>(R.id.updates).apply {
             isChecked = prefs.updates
@@ -104,14 +105,20 @@ class MainActivity : Activity() {
 
     private fun renderUpdate() {
         val release = Updater.available(this)
-        findViewById<Button>(R.id.update).apply {
-            isEnabled = Updater.work == Updater.Work.NONE
-            text = when {
-                Updater.work == Updater.Work.CHECKING -> getString(R.string.update_checking)
-                Updater.work == Updater.Work.DOWNLOADING -> getString(R.string.update_downloading, Updater.percent)
-                release != null -> getString(R.string.update_install, release.version)
-                else -> getString(R.string.update_check)
+        val idle = Updater.work == Updater.Work.NONE
+        // 有新版本时显示在最上方，从通知进来就能看到。
+        findViewById<Button>(R.id.install).apply {
+            visibility = if (release != null) View.VISIBLE else View.GONE
+            isEnabled = idle
+            text = if (Updater.work == Updater.Work.DOWNLOADING) {
+                getString(R.string.update_downloading, Updater.percent)
+            } else {
+                release?.let { getString(R.string.update_install, it.version) }
             }
+        }
+        findViewById<Button>(R.id.update).apply {
+            isEnabled = idle
+            setText(if (Updater.work == Updater.Work.CHECKING) R.string.update_checking else R.string.update_check)
         }
         // 下载期间离开了本界面时，等用户回来再打开安装界面。
         try {
@@ -121,15 +128,14 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 检查新版本；已经发现时下载并安装。 */
-    private fun update() {
-        val release = Updater.available(this)
-        if (release != null) {
-            Updater.download(this, release) { toast(R.string.toast_update_failed) }
-        } else {
-            Updater.check(this, { toast(R.string.toast_check_failed) }) {
-                if (it == null) toast(R.string.toast_latest)
-            }
+    private fun installUpdate() {
+        val release = Updater.available(this) ?: return
+        Updater.download(this, release) { toast(R.string.toast_update_failed) }
+    }
+
+    private fun checkForUpdate() {
+        Updater.check(this, { toast(R.string.toast_check_failed) }) {
+            if (it == null) toast(R.string.toast_latest) else toast(getString(R.string.update_found, it.version))
         }
     }
 
@@ -243,7 +249,9 @@ class MainActivity : Activity() {
         )
     }
 
-    private fun toast(message: Int) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    private fun toast(message: Int) = toast(getString(message))
+
+    private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
 
     private companion object {
         const val REQUEST_SCAN = 1
