@@ -71,7 +71,8 @@
   .row { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; min-height: 48px; padding: 8px 14px; }
   .row + .row { border-top: 1px solid var(--line); }
   .row > span { flex: 1 1 140px; min-width: 0; }
-  .row input[type=text] { width: 190px; }
+  .row input[type=text] { width: min(190px, 45vw); }
+  .row > span:has(+ input[type=text]) { flex-basis: 80px; }
   input[type=checkbox] {
     appearance: none; flex: none; width: 40px; height: 20px; margin: 0; border-radius: 10px;
     border: 1px solid var(--off); background: transparent; position: relative; transition: background .12s;
