@@ -54,6 +54,7 @@ says() { # <预期输出> <命令...>
   grep -qF "$expected" "$tmp/output.log"
 }
 pid() { cat "$CLIPSYNC_CONFIG_DIR/clipsync.pid"; }
+restarted() { [ "$(pid)" != "$old" ]; }
 
 # “新版本”就是在末尾多了几个字节的当前版本，这不影响运行。
 mkdir -p "$tmp/new" "$app" "$release" "$CLIPSYNC_CONFIG_DIR"
@@ -122,7 +123,7 @@ if [ "${OS:-}" = Windows_NT ]; then
   wait_for "the new version reports the update" grep -q "已更新到" "$log"
   wait_for "the old programs are deleted" test ! -e "$app/clipsync.exe.old" -a ! -e "$app/clipsyncw.exe.old"
 fi
-wait_for "the client was restarted" test "$(pid)" != "$old"
+wait_for "the client was restarted" restarted
 check "only the new one is running" says "已停止" "$app/$name" stop
 check "no temporary files are left" test -z "$(ls -A "$app" | grep -vE '^clipsyncw?(\.exe)?$')"
 
