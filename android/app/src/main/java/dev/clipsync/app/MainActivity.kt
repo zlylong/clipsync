@@ -57,6 +57,8 @@ class MainActivity : Activity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        // 从通知打开时，状态和更新按钮都在最上方。
+        findViewById<View>(R.id.page).scrollTo(0, 0)
         handleLink(intent)
     }
 
