@@ -823,10 +823,7 @@ impl App {
                 "receive" => self.change(|config| config.receive = value)?,
                 "images" => self.change(|config| config.images = value)?,
                 "paused" => self.change(|config| config.paused = value)?,
-                "updates" => {
-                    self.change(|config| config.updates = value)?;
-                    self.check_updates.store(value, Ordering::Relaxed);
-                }
+                "updates" => self.change(|config| config.updates = value)?,
                 "autostart" => {
                     if value {
                         autostart::enable()?;
@@ -903,6 +900,7 @@ impl App {
 
     fn adopt(&mut self, config: Config) -> Result<()> {
         config.save()?;
+        self.check_updates.store(config.updates, Ordering::Relaxed);
         self.config = Some(config);
         self.restart_sync();
         Ok(())
