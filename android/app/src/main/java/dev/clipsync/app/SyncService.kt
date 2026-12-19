@@ -64,7 +64,8 @@ object SyncState {
 
 /** 保持与中转的连接。除网络回调和文件传输外，所有逻辑都在主线程执行，因此无需加锁。 */
 class SyncService : Service() {
-    private class Pending(val id: String, val frame: String)
+    /** [announce] 为真时，有结果后还要告诉用户。 */
+    private class Pending(val id: String, val frame: String, val ts: Long, var announce: Boolean)
 
     private val main = Handler(Looper.getMainLooper())
     private val http = OkHttpClient.Builder()
@@ -86,6 +87,9 @@ class SyncService : Service() {
     private var keys: Keys? = null
     private var socket: WebSocket? = null
     private var connected = false
+
+    /** 已连接，并且已处理完中转补发的内容。 */
+    private var ready = false
     private var backoff = MIN_BACKOFF
     private var network: Network? = null
 
@@ -97,6 +101,7 @@ class SyncService : Service() {
     private var sentId: String? = null
 
     private val reconnect = Runnable { connect() }
+    private val ackTimeout = Runnable { onDisconnected("no ack") }
 
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
         // 仅当本应用在前台时系统才会回调；后台的情况见 LogcatWatcher。
@@ -211,13 +216,16 @@ class SyncService : Service() {
         val old = socket
         socket = null
         connected = false
+        ready = false
         sentId = null
+        main.removeCallbacks(ackTimeout)
         old?.cancel()
     }
 
     private fun onDisconnected(reason: String) {
         Log.i(TAG, "disconnected: $reason")
         dropSocket()
+        announce(R.string.toast_queued)
         setStatus(R.string.status_waiting)
         main.removeCallbacks(reconnect)
         main.postDelayed(reconnect, backoff)
@@ -232,12 +240,22 @@ class SyncService : Service() {
 
         override fun onOpen(webSocket: WebSocket, response: Response) = onMain(webSocket) {
             connected = true
-            backoff = MIN_BACKOFF
             setStatus(R.string.status_connected)
-            flush()
+            // 中转补发的内容总在第一个 pong 之前到达。等到它之后再发送积压的内容，
+            // 才能知道其他设备是否已有更新的内容，避免用旧的覆盖新的。
+            webSocket.send("ping")
         }
 
-        override fun onMessage(webSocket: WebSocket, text: String) = onMain(webSocket) { handle(text) }
+        override fun onMessage(webSocket: WebSocket, text: String) = onMain(webSocket) {
+            if (text == "pong") {
+                ready = true
+                // 内容一直得不到确认时，重连的间隔仍要逐渐加长。
+                if (pending == null) backoff = MIN_BACKOFF
+                flush()
+            } else {
+                handle(text)
+            }
+        }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) =
             onMain(webSocket) { onDisconnected("closed $code") }
@@ -270,22 +288,45 @@ class SyncService : Service() {
         lastText = text
         prefs.lastTs = now
         remember(id)
-        pending = Pending(id, frame)
+        pending = Pending(id, frame, now, manual)
         flush()
-        if (manual) toast(if (connected) R.string.toast_sent else R.string.toast_queued)
+        if (!connected) announce(R.string.toast_queued)
     }
 
-    /** 未收到确认的内容会保留，重连后重发。 */
+    /** 把手动发送的结果告诉用户，每条只提示一次。 */
+    private fun announce(message: Int) {
+        val item = pending ?: return
+        if (item.announce) toast(message)
+        item.announce = false
+    }
+
+    /** 未收到确认的内容会保留；迟迟没有确认就重连，然后重发。 */
     private fun flush() {
         val item = pending ?: return
-        if (connected && sentId != item.id && socket?.send(item.frame) == true) sentId = item.id
+        if (!ready || sentId == item.id || socket?.send(item.frame) != true) return
+        sentId = item.id
+        main.removeCallbacks(ackTimeout)
+        main.postDelayed(ackTimeout, ACK_TIMEOUT + item.frame.length / SLOWEST_UPLOAD)
+    }
+
+    /** 其他设备在 [ts] 时复制了新内容：本机更早复制的内容不必再发。 */
+    private fun supersede(ts: Long) {
+        if (pending.let { it != null && it.ts < ts }) clearPending()
+    }
+
+    private fun clearPending() {
+        pending = null
+        main.removeCallbacks(ackTimeout)
     }
 
     private fun upload(item: Outgoing.Data) {
         val files = files ?: return
         val meta = FileMeta(System.currentTimeMillis(), Build.MODEL, prefs.deviceId, item.name, item.size)
         // 之后补收到的旧内容不应覆盖刚发出的图片。
-        if (item.image) prefs.lastTs = meta.ts
+        if (item.image) {
+            prefs.lastTs = meta.ts
+            clearPending()
+        }
         transfer(item.name, R.string.sending_file) { progress ->
             val result = try {
                 item.data.use { files.upload(item.image, meta, it, progress) }
@@ -339,12 +380,17 @@ class SyncService : Service() {
             val frame = JSONObject(text)
             val id = frame.getString("id")
             when (frame.getString("t")) {
-                "ack" -> if (pending?.id == id) pending = null
+                "ack" -> if (pending?.id == id) {
+                    announce(R.string.toast_sent)
+                    clearPending()
+                    backoff = MIN_BACKOFF
+                }
                 "clip" -> if (id !in seen) {
                     remember(id)
                     val keys = keys ?: return
                     val plain = keys.decrypt(id, Keys.decode(frame.getString("n")), Keys.decode(frame.getString("c")))
                     val clip = JSONObject(String(plain))
+                    supersede(clip.getLong("ts"))
                     apply(clip.getString("text"), clip.getLong("ts"), frame.optBoolean("replay"))
                 }
                 "file", "image" -> {
@@ -352,7 +398,9 @@ class SyncService : Service() {
                     val label = FileTransfer.metaLabel(id)
                     val plain = keys.decrypt(label, Keys.decode(frame.getString("n")), Keys.decode(frame.getString("c")))
                     val image = frame.getString("t") == "image"
-                    receive(id, image, FileMeta.parse(String(plain)), frame.optBoolean("replay"))
+                    val meta = FileMeta.parse(String(plain))
+                    if (image) supersede(meta.ts)
+                    receive(id, image, meta, frame.optBoolean("replay"))
                 }
             }
         } catch (error: JSONException) {
@@ -423,7 +471,7 @@ class SyncService : Service() {
     private fun applyImage(image: File, ts: Long) {
         prefs.lastTs = ts
         lastText = null
-        pending = null
+        clearPending()
         lastWriteAt = SystemClock.elapsedRealtime()
         clipboard.setPrimaryClip(ClipData.newUri(contentResolver, "ClipSync", Storage.share(this, image)))
     }
@@ -433,7 +481,7 @@ class SyncService : Service() {
         prefs.lastTs = ts
         if (text == lastText) return
         lastText = text
-        pending = null
+        clearPending()
         // 后台读取受限，但写入是允许的。
         lastWriteAt = SystemClock.elapsedRealtime()
         clipboard.setPrimaryClip(ClipData.newPlainText("ClipSync", text))
@@ -514,6 +562,12 @@ class SyncService : Service() {
         private const val FILE_ID = 3
         private const val MIN_BACKOFF = 1_000L
         private const val MAX_BACKOFF = 60_000L
+
+        /** 发出内容后这么久没有得到中转确认，就认为连接已失效。 */
+        private const val ACK_TIMEOUT = 5_000L
+
+        /** 内容较大时，按这个速度（字节每毫秒）再多等一些时间。 */
+        private const val SLOWEST_UPLOAD = 20
         private const val ECHO_WINDOW = 1_500L
         private const val LAUNCH_GAP = 500L
         private const val SEEN_LIMIT = 64

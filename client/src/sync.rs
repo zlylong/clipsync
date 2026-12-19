@@ -15,7 +15,7 @@ use tungstenite::{Message, WebSocket};
 
 use crate::clipboard::{Image, Read, SystemClipboard};
 use crate::config::Config;
-use crate::files::{self, Incoming, Outcome};
+use crate::files::{self, ImageStatus, Incoming, Outcome};
 use crate::log::log;
 use crate::protocol::{decode_key, now_ms, Clip, Frame, Keys, Meta};
 
@@ -23,6 +23,10 @@ const TICK: Duration = Duration::from_millis(400);
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(15);
 const PING_EVERY: Duration = Duration::from_secs(25);
 const DEAD_AFTER: Duration = Duration::from_secs(60);
+/// 发出内容后这么久没有得到中转确认，就认为连接已失效。
+const ACK_TIMEOUT: Duration = Duration::from_secs(5);
+/// 内容较大时，按这个速度（字节每毫秒）再多等一些时间。
+const SLOWEST_UPLOAD: u64 = 20;
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const SEEN_LIMIT: usize = 64;
 /// 连续这么多次无法访问剪贴板（约 10 秒）就认为图形会话已经结束。
@@ -45,6 +49,15 @@ pub enum Event {
 struct Pending {
     id: String,
     frame: String,
+    /// 复制的时间。
+    ts: u64,
+    bytes: usize,
+}
+
+impl Pending {
+    fn ack_timeout(&self) -> Duration {
+        ACK_TIMEOUT + Duration::from_millis(self.frame.len() as u64 / SLOWEST_UPLOAD)
+    }
 }
 
 enum End {
@@ -74,7 +87,8 @@ struct Engine<'a> {
     last_change: u64,
     /// 交给接收线程和图片发送线程的工作，以及它们交还的结果。
     downloads: Sender<Incoming>,
-    uploads: Sender<Image>,
+    uploads: Sender<(Image, u64)>,
+    image_status: &'a ImageStatus,
     outcomes: Receiver<Outcome>,
     seen: VecDeque<String>,
     /// 尚未得到中转确认的内容；断线重连后会重发。
@@ -89,11 +103,13 @@ pub fn run(config: &Config, stop: &AtomicBool, notify: &dyn Fn(Event)) -> Result
     let (downloads, incoming) = mpsc::channel();
     let (uploads, images) = mpsc::channel();
     let (results, outcomes) = mpsc::channel();
-    let engine = Engine::new(config, stop, notify, downloads, uploads, outcomes)?;
+    let image_status = ImageStatus::default();
+    let image_status = &image_status;
+    let engine = Engine::new(config, stop, notify, downloads, uploads, image_status, outcomes)?;
     std::thread::scope(|scope| {
         let image_results = results.clone();
         scope.spawn(move || files::receive_all(config, incoming, results, stop));
-        scope.spawn(move || files::send_images(config, images, image_results));
+        scope.spawn(move || files::send_images(config, images, image_status, image_results));
         // engine 在此结束时释放，通道随之关闭，两个线程便会退出。
         engine.run(&config.server)
     })
@@ -108,7 +124,9 @@ impl Engine<'_> {
                 Ok(mut socket) => {
                     let started = Instant::now();
                     let end = self.session(&mut socket);
-                    if started.elapsed() > DEAD_AFTER {
+                    let was_ready = self.image_status.online.swap(false, Ordering::Relaxed);
+                    // 内容一直得不到确认时，重连的间隔仍要逐渐加长。
+                    if started.elapsed() > DEAD_AFTER || (was_ready && self.pending.is_none()) {
                         backoff = Duration::from_secs(1);
                     }
                     match end {
@@ -178,7 +196,8 @@ impl<'a> Engine<'a> {
         stop: &'a AtomicBool,
         notify: &'a dyn Fn(Event),
         downloads: Sender<Incoming>,
-        uploads: Sender<Image>,
+        uploads: Sender<(Image, u64)>,
+        image_status: &'a ImageStatus,
         outcomes: Receiver<Outcome>,
     ) -> Result<Self> {
         let keys = Keys::derive(&decode_key(&config.key)?);
@@ -205,6 +224,7 @@ impl<'a> Engine<'a> {
             last_change,
             downloads,
             uploads,
+            image_status,
             outcomes,
             seen: VecDeque::new(),
             pending: None,
@@ -221,7 +241,14 @@ impl<'a> Engine<'a> {
         }
         log("已连接");
         (self.notify)(Event::Connected);
+        // 中转补发的内容总在第一个 pong 之前到达。等到它之后再发送积压的内容，
+        // 才能知道其他设备是否已有更新的内容，避免用旧的覆盖新的。
+        if let Err(error) = socket.send(Message::Text("ping".to_string())) {
+            return End::Disconnected(error.to_string());
+        }
+        let mut ready = false;
         let mut sent = String::new();
+        let mut sent_at = Instant::now();
         let mut last_received = Instant::now();
         let mut last_ping = Instant::now();
         loop {
@@ -232,11 +259,12 @@ impl<'a> Engine<'a> {
             if let Err(error) = self.poll_clipboard() {
                 return End::Fatal(error);
             }
-            if let Some(pending) = self.pending.as_ref().filter(|p| p.id != sent) {
+            if let Some(pending) = self.pending.as_ref().filter(|p| ready && p.id != sent) {
                 if let Err(error) = socket.send(Message::Text(pending.frame.clone())) {
                     return End::Disconnected(error.to_string());
                 }
                 sent.clone_from(&pending.id);
+                sent_at = Instant::now();
             }
             if last_ping.elapsed() >= PING_EVERY {
                 if let Err(error) = socket.send(Message::Text("ping".to_string())) {
@@ -247,7 +275,10 @@ impl<'a> Engine<'a> {
             match socket.read() {
                 Ok(Message::Text(text)) => {
                     last_received = Instant::now();
-                    if text != "pong" {
+                    if text == "pong" {
+                        ready = true;
+                        self.image_status.online.store(true, Ordering::Relaxed);
+                    } else {
                         self.handle(&text);
                     }
                 }
@@ -256,9 +287,15 @@ impl<'a> Engine<'a> {
                     return End::Disconnected(reason);
                 }
                 Ok(_) => last_received = Instant::now(),
-                // 读超时：没有新消息，继续循环。
+                // 读超时：没有新消息。
                 Err(tungstenite::Error::Io(error))
-                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                {
+                    let unconfirmed = self.pending.as_ref().filter(|p| p.id == sent);
+                    if unconfirmed.is_some_and(|p| sent_at.elapsed() > p.ack_timeout()) {
+                        return End::Disconnected("中转没有确认收到".to_string());
+                    }
+                }
                 Err(error) => return End::Disconnected(error.to_string()),
             }
             if last_received.elapsed() > DEAD_AFTER {
@@ -308,11 +345,8 @@ impl<'a> Engine<'a> {
         if self.send {
             match self.keys.seal(&clip) {
                 Ok((id, frame)) => {
-                    let bytes = clip.text.len();
-                    log(format!("发送 {bytes} 字节"));
-                    (self.notify)(Event::Sent { bytes, image: false });
                     self.remember(id.clone());
-                    self.pending = Some(Pending { id, frame });
+                    self.pending = Some(Pending { id, frame, ts: clip.ts, bytes: clip.text.len() });
                 }
                 Err(error) => log(format!("未发送：{error:#}")),
             }
@@ -320,6 +354,7 @@ impl<'a> Engine<'a> {
         self.last_change = clip.ts;
         self.last_text = Some(clip.text);
         self.last_image = None;
+        self.image_status.wanted.store(0, Ordering::Relaxed);
         Ok(())
     }
 
@@ -332,7 +367,20 @@ impl<'a> Engine<'a> {
         self.last_text = None;
         self.last_change = now_ms();
         if self.send {
-            let _ = self.uploads.send(image);
+            self.pending = None;
+            self.image_status.wanted.store(self.last_change, Ordering::Relaxed);
+            let _ = self.uploads.send((image, self.last_change));
+        }
+    }
+
+    /// 其他设备在 `ts` 时复制了新内容：本机更早复制的内容不必再发。
+    fn supersede(&mut self, ts: u64) {
+        if self.pending.as_ref().is_some_and(|p| p.ts < ts) {
+            self.pending = None;
+        }
+        let wanted = &self.image_status.wanted;
+        if wanted.load(Ordering::Relaxed) < ts {
+            wanted.store(0, Ordering::Relaxed);
         }
     }
 
@@ -363,6 +411,7 @@ impl<'a> Engine<'a> {
                 self.last_image = Some(fingerprint);
                 self.last_text = None;
                 self.pending = None;
+                self.image_status.wanted.store(0, Ordering::Relaxed);
             }
             Err(error) => log(format!("无法写入剪贴板：{error:#}")),
         }
@@ -374,19 +423,30 @@ impl<'a> Engine<'a> {
         };
         match frame.t.as_str() {
             "ack" => {
-                if self.pending.as_ref().is_some_and(|p| p.id == frame.id) {
-                    self.pending = None;
+                if let Some(Pending { bytes, .. }) = self.pending.take_if(|p| p.id == frame.id) {
+                    log(format!("发送 {bytes} 字节"));
+                    (self.notify)(Event::Sent { bytes, image: false });
                 }
             }
             "clip" if !self.seen.contains(&frame.id) => {
                 self.remember(frame.id.clone());
                 match self.keys.open(&frame) {
-                    Ok(clip) => self.apply(clip, frame.replay),
+                    Ok(clip) => {
+                        self.supersede(clip.ts);
+                        self.apply(clip, frame.replay);
+                    }
                     Err(error) => log(format!("忽略一条消息：{error:#}")),
                 }
             }
-            "file" | "image" if self.receive => match self.keys.open_meta(&frame) {
-                Ok(meta) => self.queue_download(frame, meta),
+            "file" | "image" => match self.keys.open_meta(&frame) {
+                Ok(meta) => {
+                    if frame.t == "image" {
+                        self.supersede(meta.ts);
+                    }
+                    if self.receive {
+                        self.queue_download(frame, meta);
+                    }
+                }
                 Err(error) => log(format!("忽略一个文件：{error:#}")),
             },
             _ => {}
@@ -424,6 +484,7 @@ impl<'a> Engine<'a> {
                 self.last_image = None;
                 // 更新的内容已到，旧的待发内容不必再发。
                 self.pending = None;
+                self.image_status.wanted.store(0, Ordering::Relaxed);
             }
             Err(error) => log(format!("无法写入剪贴板：{error}")),
         }

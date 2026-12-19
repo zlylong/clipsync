@@ -62,6 +62,24 @@ test("forwards to peers, acks the sender and replays to late joiners", async () 
   for (const peer of [a, b, c]) peer.ws.terminate();
 });
 
+test("replays everything before the first pong", async () => {
+  const token = newToken();
+  const { put, finish } = files(token);
+  const a = await open(token);
+  const clip = newClip();
+  a.send(clip);
+  await a.next();
+  const id = newId();
+  assert.equal(await put(id, 0, randomBytes(100)), 204);
+  assert.equal(await finish(id, newInfo("image", 1)), 204);
+  const b = await open(token);
+  b.send("ping");
+  assert.equal(JSON.parse(await b.next()).id, clip.id);
+  assert.equal(JSON.parse(await b.next()).id, id);
+  assert.equal(await b.next(), "pong");
+  for (const peer of [a, b]) peer.ws.terminate();
+});
+
 test("keeps rooms separate", async () => {
   const a = await open(newToken());
   const b = await open(newToken());

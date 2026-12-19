@@ -4,9 +4,9 @@ use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
@@ -19,6 +19,9 @@ use crate::protocol::{chunk_count, decode_key, now_ms, random_id, Keys, Meta, CH
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 const ATTEMPTS: u32 = 4;
+/// 图片因网络问题没有发出时，隔这么久再试；每次加倍，直到上限。
+const IMAGE_RETRY: Duration = Duration::from_secs(5);
+const MAX_IMAGE_RETRY: Duration = Duration::from_secs(60);
 /// 记住最近收到的这么多个文件，重连时不会重复下载。
 const HISTORY: usize = 200;
 const PART_SUFFIX: &str = ".clipsync-part";
@@ -47,6 +50,27 @@ pub enum Outcome {
     ImageSent { bytes: usize },
     ImageReceived { image: Image, bytes: usize, meta: Meta, clipboard: u64 },
 }
+
+/// 同步主循环告诉图片发送线程的情况。
+#[derive(Default)]
+pub struct ImageStatus {
+    /// 已连接，并且已处理完中转补发的内容。
+    pub online: AtomicBool,
+    /// 等待发送的图片的复制时间；剪贴板有了更新的内容后为 0。
+    pub wanted: AtomicU64,
+}
+
+/// 重试也不会成功的错误。
+#[derive(Debug)]
+struct Rejected(String);
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Rejected {}
 
 pub struct Relay {
     agent: Agent,
@@ -107,12 +131,13 @@ impl Relay {
     }
 
     fn upload(&self, method: &str, path: &str, body: &[u8]) -> Result<()> {
-        match self.request(method, path, body)?.0 {
-            200..=299 => Ok(()),
-            404 => bail!("中转不支持文件传输，请先重新部署 Worker"),
-            403 => bail!("中转不允许传输文件"),
-            status => bail!("中转拒绝了上传（{status}）"),
-        }
+        let reason = match self.request(method, path, body)?.0 {
+            200..=299 => return Ok(()),
+            404 => "中转不支持文件传输，请先重新部署 Worker".to_string(),
+            403 => "中转不允许传输文件".to_string(),
+            status => format!("中转拒绝了上传（{status}）"),
+        };
+        bail!(Rejected(reason))
     }
 
     /// 上传一个文件，`progress` 的参数是百分比。返回文件大小。
@@ -125,27 +150,31 @@ impl Relay {
         if info.len() > MAX_FILE {
             bail!("文件超过 {} MB 的上限", MAX_FILE / 1_000_000);
         }
-        self.send("file", file_name(path), info.len(), &mut file, progress)?;
+        self.send("file", file_name(path), info.len(), now_ms(), &mut file, progress, &|| true)?;
         Ok(info.len())
     }
 
-    pub fn send_image(&self, png: &[u8]) -> Result<()> {
+    /// `ts` 是复制图片的时间。上传期间 `wanted` 变为假时放弃。
+    fn send_image(&self, png: &[u8], ts: u64, wanted: &dyn Fn() -> bool) -> Result<()> {
         if png.len() as u64 > MAX_FILE {
-            bail!("图片超过 {} MB 的上限", MAX_FILE / 1_000_000);
+            bail!(Rejected(format!("图片超过 {} MB 的上限", MAX_FILE / 1_000_000)));
         }
-        self.send("image", "image.png".into(), png.len() as u64, &mut &png[..], &|_| {})
+        let size = png.len() as u64;
+        self.send("image", "image.png".into(), size, ts, &mut &png[..], &|_| {}, wanted)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn send(
         &self,
         kind: &str,
         name: String,
         size: u64,
+        ts: u64,
         data: &mut dyn Read,
         progress: &dyn Fn(u8),
+        wanted: &dyn Fn() -> bool,
     ) -> Result<()> {
         let id = random_id()?;
-        let ts = now_ms();
         let count = chunk_count(size);
         let mut buffer = vec![0; CHUNK];
         for index in 0..count {
@@ -154,6 +183,9 @@ impl Relay {
             data.read_exact(&mut buffer[..length]).context("读取文件时出错，它可能刚被修改")?;
             let sealed = self.keys.seal_bytes(&chunk_label(&id, index, count), &buffer[..length])?;
             self.upload("PUT", &format!("{id}/{index}"), &sealed)?;
+            if !wanted() {
+                bail!(Rejected("剪贴板已有更新的内容".into()));
+            }
         }
         let meta = Meta { ts, dev: self.device.clone(), from: self.id.clone(), name, size };
         let (n, c) = self.keys.seal_meta(&id, &meta)?;
@@ -317,20 +349,66 @@ fn receive_file(
     }
 }
 
-/// 图片发送线程：积压时只发送最新的一张。
-pub fn send_images(config: &Config, images: Receiver<Image>, outcomes: Sender<Outcome>) {
+/// 图片发送线程：只发送最新的一张。离线或网络出错时保留，恢复后再发，除非剪贴板又有了更新的内容。
+pub fn send_images(
+    config: &Config,
+    images: Receiver<(Image, u64)>,
+    status: &ImageStatus,
+    outcomes: Sender<Outcome>,
+) {
     let relay = match Relay::new(config) {
         Ok(relay) => relay,
         Err(error) => return log(format!("无法发送图片：{error:#}")),
     };
-    while let Ok(image) = images.recv() {
-        let image = images.try_iter().last().unwrap_or(image);
-        match image.encode().and_then(|png| relay.send_image(&png).map(|()| png.len())) {
-            Ok(bytes) => {
-                log(format!("发送图片（{bytes} 字节）"));
-                let _ = outcomes.send(Outcome::ImageSent { bytes });
+    let mut waiting: Option<(Vec<u8>, u64)> = None;
+    let mut retry_at = Instant::now();
+    let mut pause = IMAGE_RETRY;
+    loop {
+        let next = match waiting {
+            Some(_) => images.recv_timeout(Duration::from_millis(200)),
+            None => images.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match next {
+            Ok(image) => {
+                let (image, ts) = images.try_iter().last().unwrap_or(image);
+                waiting = match image.encode() {
+                    Ok(png) => Some((png, ts)),
+                    Err(error) => {
+                        log(format!("未发送图片：{error:#}"));
+                        None
+                    }
+                };
+                retry_at = Instant::now();
+                pause = IMAGE_RETRY;
             }
-            Err(error) => log(format!("未发送图片：{error:#}")),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+
+        let Some((png, ts)) = &waiting else { continue };
+        let wanted = || status.wanted.load(Ordering::Relaxed) == *ts;
+        if !wanted() {
+            waiting = None;
+            continue;
+        }
+        if !status.online.load(Ordering::Relaxed) || Instant::now() < retry_at {
+            continue;
+        }
+        match relay.send_image(png, *ts, &wanted) {
+            Ok(()) => {
+                log(format!("发送图片（{} 字节）", png.len()));
+                let _ = outcomes.send(Outcome::ImageSent { bytes: png.len() });
+                waiting = None;
+            }
+            Err(error) if error.is::<Rejected>() => {
+                log(format!("未发送图片：{error}"));
+                waiting = None;
+            }
+            Err(error) => {
+                log(format!("图片暂时没有发出，稍后重试：{error:#}"));
+                retry_at = Instant::now() + pause;
+                pause = (pause * 2).min(MAX_IMAGE_RETRY);
+            }
         }
     }
 }

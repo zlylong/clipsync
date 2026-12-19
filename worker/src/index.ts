@@ -73,6 +73,7 @@ export class Room extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     // 心跳由运行时直接应答，不会唤醒休眠中的对象。
+    // 客户端还依赖一点：连接时补发的内容总是先于第一个 pong 到达。
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     this.createTables();
   }
