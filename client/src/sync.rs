@@ -61,6 +61,20 @@ impl Pending {
     }
 }
 
+enum Content {
+    Text(String),
+    Image(Image),
+}
+
+/// 从其他设备收到、要写入剪贴板的内容。
+struct Received {
+    content: Content,
+    bytes: usize,
+    device: String,
+    /// 已经因剪贴板被占用而推迟过。
+    delayed: bool,
+}
+
 enum End {
     /// 调用方要求停止。
     Stopped,
@@ -94,6 +108,8 @@ struct Engine<'a> {
     seen: VecDeque<String>,
     /// 尚未得到中转确认的内容；断线重连后会重发。
     pending: Option<Pending>,
+    /// 收到时剪贴板正被其他程序占用，等它空出来再写入。
+    unwritten: Option<Received>,
 }
 
 /// 持续运行，直到 `stop` 变为真；只在无法恢复时返回错误。
@@ -237,6 +253,7 @@ impl<'a> Engine<'a> {
             outcomes,
             seen: VecDeque::new(),
             pending: None,
+            unwritten: None,
         })
     }
 
@@ -265,7 +282,7 @@ impl<'a> Engine<'a> {
                 return End::Stopped;
             }
             self.collect_outcomes();
-            if let Err(error) = self.poll_clipboard() {
+            if let Err(error) = self.check_clipboard() {
                 return End::Fatal(error);
             }
             if let Some(pending) = self.pending.as_ref().filter(|p| ready && p.id != sent) {
@@ -318,9 +335,16 @@ impl<'a> Engine<'a> {
         let until = Instant::now() + duration;
         while Instant::now() < until && !self.stopped() {
             self.collect_outcomes();
-            self.poll_clipboard()?;
+            self.check_clipboard()?;
             std::thread::sleep(TICK);
         }
+        Ok(())
+    }
+
+    /// 先看本机有没有复制新内容，再写入之前没能写入的内容，这样不会覆盖用户刚复制的东西。
+    fn check_clipboard(&mut self) -> Result<()> {
+        self.poll_clipboard()?;
+        self.write_received();
         Ok(())
     }
 
@@ -334,7 +358,14 @@ impl<'a> Engine<'a> {
                         self.offer_image(image);
                         return Ok(());
                     }
-                    Read::Unchanged | Read::Nothing => return Ok(()),
+                    Read::Unchanged => return Ok(()),
+                    Read::Nothing => {
+                        // Windows 上表示刚复制了文件、密码等不同步的内容，同样比等待写入的内容新。
+                        if cfg!(windows) {
+                            self.unwritten = None;
+                        }
+                        return Ok(());
+                    }
                 }
             }
             Err(error) => {
@@ -360,6 +391,7 @@ impl<'a> Engine<'a> {
                 Err(error) => log(format!("未发送：{error:#}")),
             }
         }
+        self.unwritten = None;
         self.last_change = clip.ts;
         self.last_text = Some(clip.text);
         self.last_image = None;
@@ -372,6 +404,7 @@ impl<'a> Engine<'a> {
         if self.last_image == fingerprint {
             return;
         }
+        self.unwritten = None;
         self.last_image = fingerprint;
         self.last_text = None;
         self.last_change = now_ms();
@@ -409,21 +442,55 @@ impl<'a> Engine<'a> {
     }
 
     fn apply_image(&mut self, image: Image, bytes: usize, meta: Meta) {
+        self.unwritten = None;
         if self.last_image == Some(image.fingerprint()) {
             return;
         }
-        match self.clipboard.write_image(&image) {
-            Ok(fingerprint) => {
-                log(format!("收到图片（{bytes} 字节），来自 {}", meta.dev));
-                (self.notify)(Event::Received { bytes, image: true, device: meta.dev });
-                self.last_change = meta.ts;
-                self.last_image = Some(fingerprint);
-                self.last_text = None;
-                self.pending = None;
-                self.image_status.wanted.store(0, Ordering::Relaxed);
+        self.accept(Content::Image(image), bytes, meta.dev, meta.ts);
+    }
+
+    /// 采用其他设备在 `ts` 时复制的内容。
+    fn accept(&mut self, content: Content, bytes: usize, device: String, ts: u64) {
+        self.last_change = ts;
+        // 更新的内容已到，旧的待发内容不必再发。
+        self.pending = None;
+        self.image_status.wanted.store(0, Ordering::Relaxed);
+        self.unwritten = Some(Received { content, bytes, device, delayed: false });
+        self.write_received();
+    }
+
+    /// 剪贴板仍被占用时保留内容，下次再试。
+    fn write_received(&mut self) {
+        let Some(mut received) = self.unwritten.take() else { return };
+        let written: Result<Option<u64>> = match &received.content {
+            Content::Text(text) => self.clipboard.write(text).map(|()| None).map_err(Into::into),
+            Content::Image(image) => self.clipboard.write_image(image).map(Some),
+        };
+        let fingerprint = match written {
+            Ok(fingerprint) => fingerprint,
+            Err(error) if is_occupied(&error) => {
+                if !received.delayed {
+                    log("剪贴板正被其他程序占用，稍后写入");
+                }
+                received.delayed = true;
+                self.unwritten = Some(received);
+                return;
             }
-            Err(error) => log(format!("无法写入剪贴板：{error:#}")),
+            Err(error) => return log(format!("无法写入剪贴板：{error:#}")),
+        };
+        let Received { content, bytes, device, .. } = received;
+        self.last_image = fingerprint;
+        self.last_text = match content {
+            Content::Text(text) => Some(text),
+            Content::Image(_) => None,
+        };
+        let image = self.last_text.is_none();
+        if image {
+            log(format!("收到图片（{bytes} 字节），来自 {device}"));
+        } else {
+            log(format!("收到 {bytes} 字节，来自 {device}"));
         }
+        (self.notify)(Event::Received { bytes, image, device });
     }
 
     fn handle(&mut self, text: &str) {
@@ -480,23 +547,12 @@ impl<'a> Engine<'a> {
         if replay && clip.ts <= self.last_change {
             return;
         }
+        self.unwritten = None;
         if self.last_text.as_deref().is_some_and(|last| same_text(last, &clip.text)) {
             return;
         }
-        match self.clipboard.write(&clip.text) {
-            Ok(()) => {
-                let bytes = clip.text.len();
-                log(format!("收到 {bytes} 字节，来自 {}", clip.dev));
-                (self.notify)(Event::Received { bytes, image: false, device: clip.dev });
-                self.last_change = clip.ts;
-                self.last_text = Some(clip.text);
-                self.last_image = None;
-                // 更新的内容已到，旧的待发内容不必再发。
-                self.pending = None;
-                self.image_status.wanted.store(0, Ordering::Relaxed);
-            }
-            Err(error) => log(format!("无法写入剪贴板：{error}")),
-        }
+        let bytes = clip.text.len();
+        self.accept(Content::Text(clip.text), bytes, clip.dev, clip.ts);
     }
 
     fn remember(&mut self, id: String) {
@@ -505,6 +561,10 @@ impl<'a> Engine<'a> {
         }
         self.seen.push_back(id);
     }
+}
+
+fn is_occupied(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref(), Some(arboard::Error::ClipboardOccupied))
 }
 
 /// 有些程序会改写换行符，只差换行符时视为同一内容，避免来回同步。
@@ -562,5 +622,72 @@ mod tests {
     fn line_endings_do_not_count_as_changes() {
         assert!(same_text("a\r\nb", "a\nb"));
         assert!(!same_text("a\nb", "a b"));
+    }
+
+    /// 另一个程序占用剪贴板时收到内容。会改写系统剪贴板，所以只在 CI 中执行。
+    #[cfg(windows)]
+    mod occupied {
+        use std::cell::Cell;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+
+        use super::super::{Engine, Event};
+        use crate::clipboard::{tests::Holder, tests::LOCK, Read, SystemClipboard};
+        use crate::config::Config;
+        use crate::files::ImageStatus;
+        use crate::protocol::{now_ms, random_id, Clip};
+
+        /// 占用期间收到 `收到的内容`；占用者可以放入自己的文本。返回最终的剪贴板文本、待发内容的字节数和收到的通知数。
+        fn receive_while_occupied(copied: Option<&str>) -> (String, Option<usize>, usize) {
+            let _lock = LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            SystemClipboard::new().unwrap().write("原来的内容").unwrap();
+            let config: Config = serde_json::from_value(serde_json::json!({
+                "server": "http://127.0.0.1:9",
+                "key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+                "device": "test",
+                "id": random_id().unwrap(),
+            }))
+            .unwrap();
+            let (stop, status) = (AtomicBool::new(false), ImageStatus::default());
+            let received = Cell::new(0);
+            let notify = |event: Event| {
+                if matches!(event, Event::Received { .. }) {
+                    received.set(received.get() + 1);
+                }
+            };
+            let (downloads, _downloads) = mpsc::channel();
+            let (uploads, _uploads) = mpsc::channel();
+            let (_results, outcomes) = mpsc::channel();
+            let mut engine =
+                Engine::new(&config, &stop, &notify, downloads, uploads, &status, outcomes).unwrap();
+
+            let holder = Holder::new(copied);
+            let clip = Clip { ts: now_ms(), dev: "other".into(), text: "收到的内容".into() };
+            let (_, frame) = engine.keys.seal(&clip).unwrap();
+            engine.handle(&frame);
+            engine.check_clipboard().unwrap();
+            assert!(engine.unwritten.is_some());
+            assert_eq!(received.get(), 0);
+
+            drop(holder);
+            for _ in 0..3 {
+                engine.check_clipboard().unwrap();
+            }
+            assert!(engine.unwritten.is_none());
+            let Ok(Read::Text(text)) = SystemClipboard::new().unwrap().read(false) else { panic!("没有文本") };
+            (text, engine.pending.as_ref().map(|pending| pending.bytes), received.get())
+        }
+
+        #[test]
+        #[ignore]
+        fn received_text_is_written_later() {
+            assert_eq!(receive_while_occupied(None), ("收到的内容".into(), None, 1));
+        }
+
+        #[test]
+        #[ignore]
+        fn a_newer_local_copy_wins() {
+            assert_eq!(receive_while_occupied(Some("local")), ("local".into(), Some(5), 0));
+        }
     }
 }

@@ -378,8 +378,76 @@ mod x11 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// 改写系统剪贴板的测试不能同时运行。
+    #[cfg(windows)]
+    pub(crate) static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 在另一个线程中占用剪贴板，释放时归还。
+    #[cfg(windows)]
+    pub(crate) struct Holder {
+        release: Option<std::sync::mpsc::Sender<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    #[cfg(windows)]
+    impl Holder {
+        /// `copied` 是占用期间放入剪贴板的文本。
+        pub(crate) fn new(copied: Option<&str>) -> Self {
+            use std::ffi::c_void;
+            #[link(name = "user32")]
+            extern "system" {
+                fn OpenClipboard(window: *mut c_void) -> i32;
+                fn EmptyClipboard() -> i32;
+                fn SetClipboardData(format: u32, data: *mut c_void) -> *mut c_void;
+                fn CloseClipboard() -> i32;
+            }
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GlobalAlloc(flags: u32, size: usize) -> *mut c_void;
+                fn GlobalLock(memory: *mut c_void) -> *mut c_void;
+                fn GlobalUnlock(memory: *mut c_void) -> i32;
+            }
+            const GMEM_MOVEABLE: u32 = 2;
+            const CF_UNICODETEXT: u32 = 13;
+
+            let copied: Option<Vec<u16>> = copied.map(|text| text.encode_utf16().chain([0]).collect());
+            let (ready, is_ready) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                // SAFETY: 打开成功后才使用剪贴板；内存按文本长度分配，放入后归系统所有。
+                unsafe {
+                    while OpenClipboard(std::ptr::null_mut()) == 0 {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    if let Some(text) = copied {
+                        assert_ne!(EmptyClipboard(), 0);
+                        let memory = GlobalAlloc(GMEM_MOVEABLE, text.len() * 2);
+                        let target = GlobalLock(memory);
+                        assert!(!target.is_null());
+                        std::ptr::copy_nonoverlapping(text.as_ptr(), target.cast(), text.len());
+                        GlobalUnlock(memory);
+                        assert!(!SetClipboardData(CF_UNICODETEXT, memory).is_null());
+                    }
+                    ready.send(()).unwrap();
+                    let _ = released.recv();
+                    CloseClipboard();
+                }
+            });
+            is_ready.recv().unwrap();
+            Self { release: Some(release), thread: Some(thread) }
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            drop(self.release.take());
+            let _ = self.thread.take().map(std::thread::JoinHandle::join);
+        }
+    }
 
     #[test]
     fn images_round_trip_through_png() {
@@ -396,6 +464,7 @@ mod tests {
     #[test]
     #[ignore]
     fn exchanges_images_with_other_programs() {
+        let _lock = LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let powershell = |script: &str| {
             let script = format!(
                 "$ErrorActionPreference = 'Stop'
