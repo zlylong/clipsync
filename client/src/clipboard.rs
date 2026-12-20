@@ -385,7 +385,7 @@ pub(crate) mod tests {
     #[cfg(windows)]
     pub(crate) static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// 在另一个线程中占用剪贴板，释放时归还。
+    /// 像其他程序那样，以自己的窗口占用剪贴板，释放时归还。
     #[cfg(windows)]
     pub(crate) struct Holder {
         release: Option<std::sync::mpsc::Sender<()>>,
@@ -399,6 +399,21 @@ pub(crate) mod tests {
             use std::ffi::c_void;
             #[link(name = "user32")]
             extern "system" {
+                fn CreateWindowExW(
+                    extended_style: u32,
+                    class: *const u16,
+                    name: *const u16,
+                    style: u32,
+                    x: i32,
+                    y: i32,
+                    width: i32,
+                    height: i32,
+                    parent: *mut c_void,
+                    menu: *mut c_void,
+                    instance: *mut c_void,
+                    parameter: *mut c_void,
+                ) -> *mut c_void;
+                fn DestroyWindow(window: *mut c_void) -> i32;
                 fn OpenClipboard(window: *mut c_void) -> i32;
                 fn EmptyClipboard() -> i32;
                 fn SetClipboardData(format: u32, data: *mut c_void) -> *mut c_void;
@@ -419,7 +434,11 @@ pub(crate) mod tests {
             let thread = std::thread::spawn(move || {
                 // SAFETY: 打开成功后才使用剪贴板；内存按文本长度分配，放入后归系统所有。
                 unsafe {
-                    while OpenClipboard(std::ptr::null_mut()) == 0 {
+                    let (class, null) = ("STATIC\0".encode_utf16().collect::<Vec<_>>(), std::ptr::null_mut());
+                    let window =
+                        CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, null, null, null, null);
+                    assert!(!window.is_null());
+                    while OpenClipboard(window) == 0 {
                         std::thread::sleep(Duration::from_millis(5));
                     }
                     if let Some(text) = copied {
@@ -434,6 +453,7 @@ pub(crate) mod tests {
                     ready.send(()).unwrap();
                     let _ = released.recv();
                     CloseClipboard();
+                    DestroyWindow(window);
                 }
             });
             is_ready.recv().unwrap();
