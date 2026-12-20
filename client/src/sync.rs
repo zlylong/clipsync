@@ -19,7 +19,8 @@ use crate::files::{self, ImageStatus, Incoming, Outcome};
 use crate::log::log;
 use crate::protocol::{decode_key, now_ms, Clip, Frame, Keys, Meta};
 
-const TICK: Duration = Duration::from_millis(400);
+/// 检查剪贴板的间隔。Windows 上只需比较一个序号，可以更频繁。
+const TICK: Duration = Duration::from_millis(if cfg!(windows) { 200 } else { 400 });
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(15);
 const PING_EVERY: Duration = Duration::from_secs(25);
 const DEAD_AFTER: Duration = Duration::from_secs(60);
@@ -168,12 +169,20 @@ fn connect(server: &str, auth: &str) -> Result<Socket> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(NETWORK_TIMEOUT))?;
     stream.set_write_timeout(Some(NETWORK_TIMEOUT))?;
-    // 克隆的句柄指向同一个套接字，握手后用它改短读超时。
-    let control = stream.try_clone()?;
     let (socket, _) =
         tungstenite::client_tls(request, stream).map_err(|e| anyhow!("握手失败：{e}"))?;
-    control.set_read_timeout(Some(TICK))?;
+    set_read_timeout(&socket, TICK)?;
     Ok(socket)
+}
+
+/// 必须对正在使用的句柄设置：Windows 上，对 `try_clone` 得到的句柄设置超时不影响原来的句柄。
+fn set_read_timeout(socket: &Socket, timeout: Duration) -> Result<()> {
+    let stream = match socket.get_ref() {
+        MaybeTlsStream::Plain(stream) => stream,
+        MaybeTlsStream::Rustls(stream) => &stream.sock,
+        _ => bail!("不支持的连接类型"),
+    };
+    Ok(stream.set_read_timeout(Some(timeout))?)
 }
 
 fn connect_tcp(host: &str, port: u16) -> Result<TcpStream> {
@@ -505,7 +514,49 @@ fn same_text(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::same_text;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use tungstenite::protocol::Role;
+    use tungstenite::stream::MaybeTlsStream;
+
+    use super::{connect, same_text, set_read_timeout, Socket, NETWORK_TIMEOUT, TICK};
+
+    /// 没有新消息时，读取须在一个 TICK 左右返回，否则剪贴板的变化会迟迟不被发现。
+    fn assert_returns_quickly(socket: &mut Socket) {
+        let started = Instant::now();
+        assert!(matches!(socket.read(), Err(tungstenite::Error::Io(_))));
+        let elapsed = started.elapsed();
+        assert!(elapsed >= TICK / 2 && elapsed < TICK + Duration::from_secs(2), "{elapsed:?}");
+    }
+
+    #[test]
+    fn waiting_for_messages_does_not_hold_up_the_clipboard() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let relay = std::thread::spawn(move || tungstenite::accept(listener.accept().unwrap().0).unwrap());
+        let mut socket = connect(&server, "token").unwrap();
+        let _relay = relay.join().unwrap();
+        assert_returns_quickly(&mut socket);
+        assert_returns_quickly(&mut socket);
+    }
+
+    #[test]
+    fn the_same_applies_to_tls() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        stream.set_read_timeout(Some(NETWORK_TIMEOUT)).unwrap();
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let tls = rustls::ClientConnection::new(Arc::new(config), "localhost".try_into().unwrap()).unwrap();
+        let stream = MaybeTlsStream::Rustls(rustls::StreamOwned::new(tls, stream));
+        let mut socket = Socket::from_raw_socket(stream, Role::Client, None);
+        set_read_timeout(&socket, TICK).unwrap();
+        assert_returns_quickly(&mut socket);
+    }
 
     #[test]
     fn line_endings_do_not_count_as_changes() {
