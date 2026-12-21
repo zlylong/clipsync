@@ -185,7 +185,7 @@ def publish(tag, folder):
         folder = pathlib.Path(temporary)
         for client in clients:
             text = manifest(tag, files[client])
-            # 1.3.3 及更早的电脑端读没有签名的这一份。
+            # 1.3.4 及更早的电脑端读没有签名的这一份。
             (folder / f"{client}.json").write_text(text, "utf-8")
             if client in SIGNED:
                 (folder / f"{client}.signed.json").write_text(signed(text), "utf-8")
