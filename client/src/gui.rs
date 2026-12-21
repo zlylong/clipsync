@@ -531,6 +531,7 @@ impl App {
             sync::Event::Received { bytes, image, device } => {
                 self.last = Some(Activity::now(image_label(image), bytes as u64, Some(device)));
             }
+            sync::Event::NotSent { reason } => self.balloon("复制的内容没有同步", &reason, true),
             sync::Event::File(event) => return self.file_event(event),
         }
         self.refresh();

@@ -226,6 +226,8 @@ mod x11 {
     use std::thread::sleep;
     use std::time::{Duration, Instant};
 
+    use wl_clipboard_rs::paste::{get_mime_types, ClipboardType, Seat};
+    use wl_clipboard_rs::utils::is_primary_selection_supported;
     use x11rb::connection::Connection;
     use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
     use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, Window, WindowClass};
@@ -239,6 +241,8 @@ mod x11 {
     const IMAGE_POLL: Duration = Duration::from_secs(2);
     const ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
     const TEXT_TYPES: [&str; 5] = ["UTF8_STRING", "text/plain;charset=utf-8", "STRING", "TEXT", "text/plain"];
+    /// 密码管理器（如 KeePassXC）随密码一起提供这个类型，表示“不要记录本次内容”。源自 KDE。
+    pub const SECRET_TYPE: &str = "x-kde-passwordManagerHint";
 
     /// 剪贴板中有什么。
     pub enum Offer {
@@ -252,27 +256,77 @@ mod x11 {
 
     pub enum Changes {
         Watch(Watch),
-        Poll { last_image: Option<Instant> },
+        Poll { last_image: Option<Instant>, secrets: Secrets },
+    }
+
+    /// 轮询时怎样得知内容是否来自密码管理器。
+    pub enum Secrets {
+        /// 桌面提供 data-control 协议（KDE、Sway 等），arboard 用它读写。
+        Wayland,
+        /// 否则 arboard 经由 X11 读写，在 GNOME 的 Wayland 会话中就是 XWayland。
+        X11(Watch),
+        Unknown,
+    }
+
+    impl Secrets {
+        fn found(&mut self) -> bool {
+            match self {
+                Self::Wayland => get_mime_types(ClipboardType::Regular, Seat::Unspecified)
+                    .is_ok_and(|types| types.contains(SECRET_TYPE)),
+                Self::X11(watch) => watch.is_secret().unwrap_or_else(|_| {
+                    // 与 X 服务器的连接已断开。
+                    *self = Self::Unknown;
+                    false
+                }),
+                Self::Unknown => false,
+            }
+        }
     }
 
     impl Changes {
         pub fn new() -> Self {
             if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-                if let Ok(watch) = Watch::new() {
-                    return Self::Watch(watch);
-                }
+                return match Watch::new() {
+                    Ok(watch) => Self::Watch(watch),
+                    Err(_) => Self::Poll { last_image: None, secrets: Secrets::Unknown },
+                };
             }
-            Self::Poll { last_image: None }
+            // arboard 也是这样决定用哪种方式读写的。
+            let secrets = if is_primary_selection_supported().is_ok() {
+                Secrets::Wayland
+            } else {
+                Watch::new().map_or(Secrets::Unknown, Secrets::X11)
+            };
+            Self::Poll { last_image: None, secrets }
+        }
+
+        /// 与 GNOME 的 Wayland 会话相同：轮询，并经由 X11 查看内容的类型。
+        #[cfg(test)]
+        pub fn poll_x11() -> Self {
+            Self::Poll { last_image: None, secrets: Secrets::X11(Watch::new().unwrap()) }
+        }
+
+        #[cfg(test)]
+        pub fn describe(&self) -> &'static str {
+            match self {
+                Self::Watch(_) => "watch",
+                Self::Poll { secrets: Secrets::Wayland, .. } => "poll, wayland",
+                Self::Poll { secrets: Secrets::X11(_), .. } => "poll, x11",
+                Self::Poll { secrets: Secrets::Unknown, .. } => "poll",
+            }
         }
 
         pub fn check(&mut self) -> Offer {
             match self {
                 Self::Watch(watch) => watch.check().unwrap_or_else(|_| {
                     // 与 X 服务器的连接已断开。
-                    *self = Self::Poll { last_image: None };
+                    *self = Self::Poll { last_image: None, secrets: Secrets::Unknown };
                     Offer::Unknown { try_image: true }
                 }),
-                Self::Poll { last_image } => {
+                Self::Poll { last_image, secrets } => {
+                    if secrets.found() {
+                        return Offer::Nothing;
+                    }
                     let try_image = last_image.is_none_or(|last| last.elapsed() >= IMAGE_POLL);
                     if try_image {
                         *last_image = Some(Instant::now());
@@ -299,6 +353,7 @@ mod x11 {
         targets: Atom,
         property: Atom,
         png: Atom,
+        secret: Atom,
         text: Vec<Atom>,
         changed: bool,
     }
@@ -320,12 +375,13 @@ mod x11 {
             let targets = atom("TARGETS")?;
             let property = atom("CLIPSYNC_TARGETS")?;
             let png = atom("image/png")?;
+            let secret = atom(SECRET_TYPE)?;
             let text = TEXT_TYPES.iter().map(|name| atom(name)).collect::<Result<Vec<_>>>()?;
 
             connection.xfixes_query_version(5, 0)?.reply()?;
             let mask = SelectionEventMask::SET_SELECTION_OWNER;
             connection.xfixes_select_selection_input(window, clipboard, mask)?.check()?;
-            Ok(Self { connection, window, clipboard, targets, property, png, text, changed: true })
+            Ok(Self { connection, window, clipboard, targets, property, png, secret, text, changed: true })
         }
 
         fn check(&mut self) -> Result<Offer> {
@@ -339,13 +395,22 @@ mod x11 {
                 // 对方没有回答，按文本试一次。
                 return Ok(Offer::Text);
             };
-            Ok(if self.text.iter().any(|text| types.contains(text)) {
+            Ok(if types.contains(&self.secret) {
+                Offer::Nothing
+            } else if self.text.iter().any(|text| types.contains(text)) {
                 Offer::Text
             } else if types.contains(&self.png) {
                 Offer::Image
             } else {
                 Offer::Nothing
             })
+        }
+
+        /// 轮询时使用：当前的内容是否带有密码管理器的标记。
+        fn is_secret(&mut self) -> Result<bool> {
+            // 上次询问超时后才到的回答不能算作这一次的。
+            while self.connection.poll_for_event()?.is_some() {}
+            Ok(self.types()?.is_some_and(|types| types.contains(&self.secret)))
         }
 
         /// 询问剪贴板的所有者能提供哪些类型；超时返回 None。
@@ -382,7 +447,6 @@ pub(crate) mod tests {
     use super::*;
 
     /// 改写系统剪贴板的测试不能同时运行。
-    #[cfg(windows)]
     pub(crate) static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// 像其他程序那样，以自己的窗口占用剪贴板，释放时归还。
@@ -523,5 +587,143 @@ pub(crate) mod tests {
 
         clipboard.write("文本").unwrap();
         assert!(matches!(clipboard.read(true), Ok(Read::Text(text)) if text == "文本"));
+    }
+
+    /// 像密码管理器那样在 X11 上提供文本；`secret` 为真时带上“不要记录”的标记。
+    #[cfg(not(windows))]
+    struct Owner {
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    #[cfg(not(windows))]
+    impl Owner {
+        fn new(text: &'static str, secret: bool) -> Self {
+            use std::sync::atomic::Ordering;
+            use x11rb::connection::Connection;
+            use x11rb::protocol::xproto::{
+                AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, SelectionNotifyEvent,
+                WindowClass, SELECTION_NOTIFY_EVENT,
+            };
+            use x11rb::protocol::Event;
+            use x11rb::wrapper::ConnectionExt as _;
+
+            let (connection, screen) = x11rb::connect(None).unwrap();
+            let screen = &connection.setup().roots[screen];
+            let (root, visual) = (screen.root, screen.root_visual);
+            let window = connection.generate_id().unwrap();
+            let (class, options) = (WindowClass::INPUT_OUTPUT, CreateWindowAux::new());
+            connection.create_window(0, window, root, 0, 0, 1, 1, 0, class, visual, &options).unwrap();
+            let atom = |name: &str| connection.intern_atom(false, name.as_bytes()).unwrap().reply().unwrap().atom;
+            let (clipboard, targets, utf8) = (atom("CLIPBOARD"), atom("TARGETS"), atom("UTF8_STRING"));
+            let hint = atom(x11::SECRET_TYPE);
+            connection.set_selection_owner(window, clipboard, x11rb::CURRENT_TIME).unwrap();
+            assert_eq!(connection.get_selection_owner(clipboard).unwrap().reply().unwrap().owner, window);
+
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stopped = stop.clone();
+            let thread = std::thread::spawn(move || {
+                while !stopped.load(Ordering::Relaxed) {
+                    let Some(event) = connection.poll_for_event().unwrap() else {
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    };
+                    let Event::SelectionRequest(request) = event else { continue };
+                    let (to, mut property) = (request.requestor, request.property);
+                    let replace = PropMode::REPLACE;
+                    if request.target == targets {
+                        let mut offered = vec![targets, utf8];
+                        offered.extend(secret.then_some(hint));
+                        connection.change_property32(replace, to, property, AtomEnum::ATOM, &offered).unwrap();
+                    } else if request.target == utf8 {
+                        connection.change_property8(replace, to, property, utf8, text.as_bytes()).unwrap();
+                    } else if secret && request.target == hint {
+                        connection.change_property8(replace, to, property, hint, b"secret").unwrap();
+                    } else {
+                        property = x11rb::NONE;
+                    }
+                    let answer = SelectionNotifyEvent {
+                        response_type: SELECTION_NOTIFY_EVENT,
+                        sequence: 0,
+                        time: request.time,
+                        requestor: to,
+                        selection: request.selection,
+                        target: request.target,
+                        property,
+                    };
+                    connection.send_event(false, to, EventMask::NO_EVENT, answer).unwrap();
+                    connection.flush().unwrap();
+                }
+            });
+            Self { stop, thread: Some(thread) }
+        }
+    }
+
+    #[cfg(not(windows))]
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn assert_reads(clipboard: &mut SystemClipboard, text: &str, secret: bool) {
+        let how = clipboard.changes.describe();
+        match clipboard.read(false) {
+            Ok(Read::Text(read)) if !secret => assert_eq!(read, text, "{how}"),
+            Ok(Read::Nothing) if secret => {}
+            Ok(Read::Text(_)) => panic!("{how}: 读到了带有标记的内容"),
+            Ok(Read::Nothing) => panic!("{how}: 没有读到内容"),
+            Ok(_) => panic!("{how}: 不是文本"),
+            Err(error) => panic!("{how}: {error}"),
+        }
+    }
+
+    /// 须在 X 服务器上运行，例如 xvfb-run。
+    #[cfg(not(windows))]
+    #[test]
+    #[ignore]
+    fn secrets_are_not_read_on_x11() {
+        let _lock = LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        for secret in [false, true, false] {
+            let _owner = Owner::new("hunter2", secret);
+            let mut watching = SystemClipboard::new().unwrap();
+            assert_eq!(watching.changes.describe(), "watch");
+            let changes = x11::Changes::poll_x11();
+            let mut polling = SystemClipboard { inner: Clipboard::new().unwrap(), changes };
+            for _ in 0..3 {
+                assert_reads(&mut polling, "hunter2", secret);
+            }
+            assert_reads(&mut watching, "hunter2", secret);
+            assert!(matches!(watching.read(false), Ok(Read::Unchanged)));
+        }
+    }
+
+    /// 须在提供 data-control 协议的 Wayland 桌面上运行，例如无显示器的 Sway。
+    #[cfg(not(windows))]
+    #[test]
+    #[ignore]
+    fn secrets_are_not_read_on_wayland() {
+        use wl_clipboard_rs::copy::{MimeSource, MimeType, Options, Source};
+
+        let _lock = LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        for secret in [false, true, false] {
+            let source = |data: &[u8], mime_type| MimeSource { source: Source::Bytes(data.into()), mime_type };
+            let mut sources = vec![source(b"hunter2", MimeType::Text)];
+            if secret {
+                sources.push(source(b"secret", MimeType::Specific(x11::SECRET_TYPE.into())));
+            }
+            Options::new().copy_multi(sources).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+
+            let mut clipboard = SystemClipboard::new().unwrap();
+            assert_eq!(clipboard.changes.describe(), "poll, wayland");
+            for _ in 0..3 {
+                assert_reads(&mut clipboard, "hunter2", secret);
+            }
+        }
     }
 }

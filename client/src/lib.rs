@@ -36,6 +36,7 @@ pub fn desktop_notify(event: sync::Event) {
         sync::Event::File(files::Event::Failed { name, reason, .. }) => {
             (format!("未能接收 {name}"), reason)
         }
+        sync::Event::NotSent { reason } => ("复制的内容没有同步".to_string(), reason),
         _ => return,
     };
     notify_send(&title, &body);

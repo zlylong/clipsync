@@ -155,6 +155,11 @@ pub fn random_id() -> Result<String> {
     Ok(hex(&random::<16>()?))
 }
 
+/// 消息和文件的 ID 是 32 位小写十六进制数。它会用在下载地址和临时文件名中，所以收到时要检查。
+pub fn is_id(text: &str) -> bool {
+    text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
@@ -252,6 +257,17 @@ mod tests {
         assert_eq!(keys().open_bytes(&format!("{ID}/0/1"), &chunk).unwrap(), b"hello");
         assert!(keys().open_bytes(&format!("{ID}/1/2"), &chunk).is_err());
         assert!(keys().open_bytes(ID, &chunk[..5]).is_err());
+    }
+
+    #[test]
+    fn recognizes_ids() {
+        assert!(is_id(ID) && is_id(&random_id().unwrap()));
+        for text in ["", "00112233445566778899aabbccddeef", "00112233445566778899AABBCCDDEEFF"] {
+            assert!(!is_id(text), "{text}");
+        }
+        for text in ["../../../../../../../../../../ab", "0011223344556677/899aabbccddeeff"] {
+            assert!(text.len() == 32 && !is_id(text), "{text}");
+        }
     }
 
     #[test]

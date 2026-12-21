@@ -223,18 +223,28 @@ fn env_path(name: &str) -> Option<PathBuf> {
 }
 
 /// 配置里有密钥，Linux 上仅允许本用户读写。Windows 的 %APPDATA% 默认已是如此。
+/// 先写到旁边的文件再改名：中途断电或崩溃时，原来的配置（和密钥）还在。
 fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let draft = path.with_extension("tmp");
+    // 上次没写完留下的；重新创建才能保证权限正确。
+    let _ = fs::remove_file(&draft);
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
-        if path.exists() {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        }
     }
-    options.open(path)?.write_all(data)
+    // 文件在改名之前关闭。
+    let written = options.open(&draft).and_then(|mut file| {
+        file.write_all(data)?;
+        file.sync_all()
+    });
+    let result = written.and_then(|()| fs::rename(&draft, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&draft);
+    }
+    result
 }
 
 pub fn normalize_server(input: &str) -> Result<String> {
@@ -288,6 +298,26 @@ mod tests {
         assert_ne!(joined.id, config.id);
         assert!(Config::from_link("clipsync://pair?key=short&server=https://a").is_err());
         assert!(Config::from_link("https://a.example.com").is_err());
+    }
+
+    #[test]
+    fn saving_replaces_the_whole_file() {
+        let folder = std::env::temp_dir().join(format!("clipsync-config-{}", random_id().unwrap()));
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("config.json");
+        // 上次没写完留下的文件不影响保存。
+        fs::write(folder.join("config.tmp"), "x").unwrap();
+        write_private(&path, b"first, and longer").unwrap();
+        write_private(&path, b"second").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        let names: Vec<_> = fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, ["config.json"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

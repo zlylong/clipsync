@@ -17,7 +17,7 @@ use crate::clipboard::{Image, Read, SystemClipboard};
 use crate::config::Config;
 use crate::files::{self, ImageStatus, Incoming, Outcome};
 use crate::log::log;
-use crate::protocol::{decode_key, now_ms, Clip, Frame, Keys, Meta};
+use crate::protocol::{decode_key, is_id, now_ms, Clip, Frame, Keys, Meta};
 
 /// 检查剪贴板的间隔。Windows 上只需比较一个序号，可以更频繁。
 const TICK: Duration = Duration::from_millis(if cfg!(windows) { 200 } else { 400 });
@@ -44,6 +44,8 @@ pub enum Event {
     Waiting { reason: String },
     Sent { bytes: usize, image: bool },
     Received { bytes: usize, image: bool, device: String },
+    /// 本机复制的内容无法发送，例如文本太大。
+    NotSent { reason: String },
     File(files::Event),
 }
 
@@ -388,7 +390,11 @@ impl<'a> Engine<'a> {
                     self.remember(id.clone());
                     self.pending = Some(Pending { id, frame, ts: clip.ts, bytes: clip.text.len() });
                 }
-                Err(error) => log(format!("未发送：{error:#}")),
+                Err(error) => {
+                    let reason = format!("{error:#}");
+                    log(format!("未发送：{reason}"));
+                    (self.notify)(Event::NotSent { reason });
+                }
             }
         }
         self.unwritten = None;
@@ -497,6 +503,10 @@ impl<'a> Engine<'a> {
         let Ok(frame) = serde_json::from_str::<Frame>(text) else {
             return log("忽略无法识别的消息");
         };
+        // ID 会用在下载地址和临时文件名中，不能相信中转一定检查过。
+        if matches!(frame.t.as_str(), "clip" | "file" | "image") && !is_id(&frame.id) {
+            return log("忽略无法识别的消息");
+        }
         match frame.t.as_str() {
             "ack" => {
                 if let Some(Pending { bytes, .. }) = self.pending.take_if(|p| p.id == frame.id) {
