@@ -55,6 +55,7 @@ class SendActivity : Activity() {
     private fun finishWithStream(uri: Uri) {
         handled = true
         val problem = try {
+            if (!isShareable(uri.scheme, uri.authority, packageName)) throw IOException("not shareable: $uri")
             val image = if (intent.type?.startsWith("image/") == true) readImage(uri) else null
             if (image != null) SyncService.submitImage(this, image) else submitFile(uri)
         } catch (error: IOException) {

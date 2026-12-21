@@ -77,6 +77,21 @@ class ProtocolTest {
     }
 
     @Test
+    fun checksIdsAndSharedAddresses() {
+        assertTrue(isId(id))
+        for (bad in listOf("", id.dropLast(1), id.uppercase(), "../../../../../../../../../../ab")) {
+            assertFalse(bad, isId(bad))
+        }
+        val app = "dev.clipsync.app"
+        assertTrue(isShareable("content", "com.android.providers.media.documents", app))
+        assertTrue(isShareable("content", "media", app))
+        assertFalse(isShareable("file", null, app))
+        assertFalse(isShareable(null, null, app))
+        assertFalse(isShareable("content", "$app.files", app))
+        assertFalse(isShareable("content", "10@$app.files", app))
+    }
+
+    @Test
     fun parsesPairingLinks() {
         val good = "clipsync://pair?key=$key&server=https://clip.example.com"
         assertEquals(Pairing("https://clip.example.com", key), Pairing.parse(" $good\n"))

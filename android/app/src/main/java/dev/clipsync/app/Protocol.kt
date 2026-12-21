@@ -71,6 +71,18 @@ class Keys(key: ByteArray) {
     }
 }
 
+private val ID = Regex("[0-9a-f]{32}")
+
+/** 消息和文件的 ID 会用在下载地址和临时文件名中，所以收到时要检查。 */
+fun isId(text: String): Boolean = ID.matches(text)
+
+/**
+ * 其他应用请本应用发送的地址是否可以接受。只接受其他应用提供的内容：
+ * file:// 之类的地址会以本应用的身份读取，可能指向本应用自己的数据（其中有密钥）。
+ */
+fun isShareable(scheme: String?, authority: String?, packageName: String): Boolean =
+    scheme == "content" && authority?.substringAfterLast('@')?.startsWith("$packageName.") != true
+
 data class Pairing(val server: String, val key: String) {
     companion object {
         private val SERVER = Regex("https://[A-Za-z0-9.-]+(:[0-9]{1,5})?")

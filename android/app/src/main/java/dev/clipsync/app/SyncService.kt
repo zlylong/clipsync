@@ -386,7 +386,7 @@ class SyncService : Service() {
                     clearPending()
                     backoff = MIN_BACKOFF
                 }
-                "clip" -> if (id !in seen) {
+                "clip" -> if (isId(id) && id !in seen) {
                     remember(id)
                     val keys = keys ?: return
                     val plain = keys.decrypt(id, Keys.decode(frame.getString("n")), Keys.decode(frame.getString("c")))
@@ -395,6 +395,7 @@ class SyncService : Service() {
                     apply(clip.getString("text"), clip.getLong("ts"), frame.optBoolean("replay"))
                 }
                 "file", "image" -> {
+                    if (!isId(id)) return
                     val keys = keys ?: return
                     val label = FileTransfer.metaLabel(id)
                     val plain = keys.decrypt(label, Keys.decode(frame.getString("n")), Keys.decode(frame.getString("c")))
