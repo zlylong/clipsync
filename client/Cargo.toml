@@ -1,6 +1,6 @@
 [package]
 name = "clipsync"
-version = "1.3.2"
+version = "1.3.3"
 edition = "2021"
 rust-version = "1.92"
 description = "End-to-end encrypted clipboard and file sync client for Linux and Windows"
@@ -42,6 +42,8 @@ tao = "0.38"
 # 直接通过 D-Bus 显示顶栏图标，不需要 libayatana-appindicator。
 tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
 wry = "0.58"
+# 与 arboard 用的是同一份，用来查看剪贴板内容附带的类型。
+wl-clipboard-rs = "0.9.3"
 x11rb = { version = "0.13", features = ["xfixes"] }
 
 [target.'cfg(windows)'.dependencies]
