@@ -791,6 +791,8 @@ impl App {
         let webview = builder.with_browser_accelerator_keys(false).build(&window)?;
         #[cfg(not(windows))]
         let webview = builder.build_gtk(window.default_vbox().context("窗口没有内容区域")?)?;
+        #[cfg(not(windows))]
+        redraw_on_scale_change(&webview);
         Ok(SettingsWindow { webview, window, ready: false })
     }
 
@@ -1072,6 +1074,19 @@ fn window_size(saved: Option<&WindowState>, screen: Option<LogicalSize<f64>>) ->
     size.width = size.width.max(SMALLEST_WINDOW.width);
     size.height = size.height.max(SMALLEST_WINDOW.height);
     size
+}
+
+/// 窗口移到缩放比例不同的显示器上时，WebKitGTK 仍按原来的比例提交画面：页面变成空白或花屏，
+/// 只有之后变动的小块会画出来。重新显示一次页面，它才会按新的比例整页重画。
+#[cfg(not(windows))]
+fn redraw_on_scale_change(webview: &WebView) {
+    use gtk::prelude::WidgetExt;
+    use wry::WebViewExtUnix;
+    webview.webview().connect_scale_factor_notify(|view| {
+        view.hide();
+        let view = view.clone();
+        gtk::glib::idle_add_local_once(move || view.show());
+    });
 }
 
 impl SettingsWindow {
