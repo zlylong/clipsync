@@ -149,7 +149,9 @@ clipsync install
 
 ## 6. 更新
 
-客户端每天向 GitHub 查询一次新版本，发现后提示你，由你决定何时更新。下载的文件与发布时登记的 SHA-256 一致才会安装，配对和设置都会保留。
+客户端每天向 GitHub 查询一次新版本，发现后提示你，由你决定何时更新。配对和设置都会保留。
+
+电脑端只安装带有发布者签名的更新（1.3.4 起）：版本信息用 Ed25519 签名，公钥写在客户端里，下载的文件要与签过名的 SHA-256 一致。Android 由系统检查 APK 的签名。
 
 | 系统 | 更新方式 | 关闭自动检查 |
 | --- | --- | --- |
@@ -160,7 +162,7 @@ clipsync install
 - 1.0.1 及更早的版本没有这项功能，需要先手动安装一次新版本。
 - Linux 1.2.0 及更早的免安装版（tar.gz）自动更新后还没有图形界面，需要重新下载一次压缩包。deb 安装的不受影响。
 - 查询会让 GitHub 看到你的 IP 地址和客户端版本号，不会发送其他信息。
-- 如果 Fork 了本仓库，请把 `client/src/update.rs` 和 `Updater.kt` 中的地址改成你自己的仓库。
+- 如果 Fork 了本仓库，请把 `client/src/update.rs` 和 `Updater.kt` 中的地址改成你自己的仓库，并按下面的“更新的签名”换成你自己的密钥。
 
 ## Android 的限制
 
@@ -239,6 +241,19 @@ base64 -w0 release.p12
 ```
 
 把最后一条命令的输出存为仓库的 Secret `ANDROID_KEYSTORE_BASE64`，把导出时设置的密码存为 `ANDROID_KEYSTORE_PASSWORD`。妥善备份 `release.p12`，然后删除 `key.pem`。
+
+## 更新的签名（使用自己的仓库发布时需要）
+
+电脑端只安装用 `client/src/update.rs` 的 `KEYS` 中列出的公钥签过名的更新。在 Linux 或 WSL 中生成一次密钥：
+
+```
+openssl genpkey -algorithm ed25519 -out update-signing-key.pem
+openssl pkey -in update-signing-key.pem -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n'
+```
+
+把 `update-signing-key.pem` 的内容存为仓库的 Secret `UPDATE_SIGNING_KEY`，把第二条命令输出的公钥写进 `KEYS`。发布时 CI 会先核对两者是否一致。
+
+请妥善备份这个文件：丢失后，已安装的客户端不会再接受任何更新，只能手动重装。要更换密钥，先用旧密钥发布一个同时列出新旧公钥的版本，等各台设备都更新后再只用新密钥。
 
 ## 开发
 

@@ -424,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "clipsync"
-version = "1.3.3"
+version = "1.3.4"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -436,6 +436,7 @@ dependencies = [
  "image",
  "qrcode",
  "rfd",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

@@ -1,4 +1,5 @@
-//! 检查并安装新版本。新版本来自 GitHub Releases，下载后按发布时登记的 SHA-256 校验。
+//! 检查并安装新版本。新版本来自 GitHub Releases：版本信息要有发布者的签名，
+//! 下载的文件再按其中登记的 SHA-256 校验。
 
 use std::collections::HashMap;
 use std::fs;
@@ -6,6 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -21,6 +25,11 @@ const RELEASES: &str = "https://github.com/zlylong/clipsync/releases";
 /// 测试时用来代替上面的地址。
 const RELEASES_VARIABLE: &str = "CLIPSYNC_RELEASES_URL";
 /// 登录后先让同步连接上，再检查更新。
+/// 版本信息要有其中一个公钥的签名（Ed25519，十六进制）。私钥不在仓库里，发布时由 scripts/clients.py 签名。
+/// 更换密钥时，先用旧密钥发布一个同时列出新旧公钥的版本。
+const KEYS: [&str; 1] = ["7712d670584e53ab02115db8b81b2ec7c184f0e2bc6ebe1072de084d39034745"];
+/// 测试时用来代替上面的公钥，只在地址也被代替时有效。
+const KEY_VARIABLE: &str = "CLIPSYNC_UPDATE_KEY";
 const FIRST_CHECK: Duration = Duration::from_secs(30);
 const CHECK_EVERY: Duration = Duration::from_secs(24 * 3600);
 const RETRY_AFTER: Duration = Duration::from_secs(6 * 3600);
@@ -29,6 +38,15 @@ const MAX_DOWNLOAD: u64 = 100_000_000;
 
 /// 各端分开发布，只检查本端的版本。
 const CLIENT: &str = if cfg!(windows) { "windows" } else { "linux" };
+
+/// 版本信息和它的签名。两者放在同一个文件里，这样总是一起更换。
+#[derive(Deserialize)]
+struct Signed {
+    /// 签名针对的就是这段文字，所以原样保存，不重新排版。
+    manifest: String,
+    /// Base64。
+    signature: String,
+}
 
 /// 一个新版本，内容来自发布时由 scripts/clients.py 生成的文件。
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -50,9 +68,40 @@ fn releases_url() -> String {
 
 /// 查询最新版本；已是最新时返回 None。
 pub fn check() -> Result<Option<Release>> {
-    let url = format!("{}/download/updates/{CLIENT}.json", releases_url());
-    let manifest = fetch(&url, MAX_MANIFEST).context("无法查询新版本")?;
-    newer(&manifest, current_version())
+    let url = format!("{}/download/updates/{CLIENT}.signed.json", releases_url());
+    let signed = fetch(&url, MAX_MANIFEST).context("无法查询新版本")?;
+    let manifest = verified(&signed, &keys())?;
+    newer(manifest.as_bytes(), current_version())
+}
+
+fn keys() -> Vec<String> {
+    match (std::env::var(RELEASES_VARIABLE), std::env::var(KEY_VARIABLE)) {
+        (Ok(_), Ok(key)) => vec![key],
+        _ => KEYS.iter().map(|key| key.to_string()).collect(),
+    }
+}
+
+/// 检查签名，返回签过名的版本信息。
+fn verified(signed: &[u8], keys: &[String]) -> Result<String> {
+    let invalid = "新版本的签名无效，没有安装";
+    let signed: Signed = serde_json::from_slice(signed).context(invalid)?;
+    let signature = STANDARD.decode(&signed.signature).context(invalid)?;
+    let matches = |key: &String| {
+        unhex(key).is_some_and(|key| {
+            UnparsedPublicKey::new(&ED25519, key).verify(signed.manifest.as_bytes(), &signature).is_ok()
+        })
+    };
+    if !keys.iter().any(matches) {
+        bail!(invalid);
+    }
+    Ok(signed.manifest)
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 || !text.is_ascii() {
+        return None;
+    }
+    (0..text.len()).step_by(2).map(|at| u8::from_str_radix(&text[at..at + 2], 16).ok()).collect()
 }
 
 fn newer(manifest: &[u8], current: &str) -> Result<Option<Release>> {
@@ -335,6 +384,47 @@ mod tests {
 
     fn manifest(version: &str, tag: &str) -> String {
         format!(r#"{{"version":"{version}","tag":"{tag}","files":{{"a":"b"}}}}"#)
+    }
+
+    #[test]
+    fn accepts_only_signed_manifests() {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let pair = || {
+            let document = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+            Ed25519KeyPair::from_pkcs8(document.as_ref()).unwrap()
+        };
+        let (ours, theirs) = (pair(), pair());
+        let public = |pair: &Ed25519KeyPair| vec![hex(pair.public_key().as_ref())];
+        let text = manifest("2.0.0", "v2.0.0");
+        let file = |manifest: &str, signature: &[u8]| {
+            serde_json::json!({ "manifest": manifest, "signature": STANDARD.encode(signature) }).to_string()
+        };
+        let signature = ours.sign(text.as_bytes());
+        let signed = file(&text, signature.as_ref());
+
+        assert_eq!(verified(signed.as_bytes(), &public(&ours)).unwrap(), text);
+        // 列出的公钥中有一个对得上就可以。
+        let both = [public(&theirs), public(&ours)].concat();
+        assert!(verified(signed.as_bytes(), &both).is_ok());
+
+        assert!(verified(signed.as_bytes(), &public(&theirs)).is_err());
+        assert!(verified(signed.as_bytes(), &[]).is_err());
+        assert!(verified(signed.as_bytes(), &["zz".to_string(), "7".to_string(), "é".to_string()]).is_err());
+        let changed = file(&text.replace("2.0.0", "2.0.1"), signature.as_ref());
+        assert!(verified(changed.as_bytes(), &public(&ours)).is_err());
+        let other = file(&text, theirs.sign(text.as_bytes()).as_ref());
+        assert!(verified(other.as_bytes(), &public(&ours)).is_err());
+        assert!(verified(file(&text, &[]).as_bytes(), &public(&ours)).is_err());
+        // 没有签名的旧格式。
+        assert!(verified(text.as_bytes(), &public(&ours)).is_err());
+        assert!(verified(b"", &public(&ours)).is_err());
+    }
+
+    #[test]
+    fn the_built_in_keys_are_usable() {
+        for key in KEYS {
+            assert_eq!(unhex(key).map(|key| key.len()), Some(32), "{key}");
+        }
     }
 
     #[test]

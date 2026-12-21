@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # 测试更新：在本地模拟发布页面，让客户端把自己更新到“99.0.0”。Linux 和 Windows（Git Bash）通用。
+# 更新信息用临时生成的密钥签名，需要 openssl。
 # Linux 需要 Xvfb，并且要在 D-Bus 会话中运行；测试 deb 时还需要免密码的 sudo。
 # 用法：scripts/update-test.sh <clipsync 可执行文件>
 set -euo pipefail
@@ -10,10 +11,14 @@ tmp=$(mktemp -d)
 python=$(command -v python3 || command -v python)
 [ "${OS:-}" = Windows_NT ] && client=windows || client=linux
 release=$tmp/www/download/$client-v99.0.0
-manifest=$tmp/www/download/updates/$client.json
+manifest=$tmp/www/download/updates/$client.signed.json
 app=$tmp/app
 pids=()
 export CLIPSYNC_CONFIG_DIR=$tmp/config CLIPSYNC_RELEASES_URL=http://127.0.0.1:8790
+UPDATE_SIGNING_KEY=$(openssl genpkey -algorithm ed25519)
+export UPDATE_SIGNING_KEY
+CLIPSYNC_UPDATE_KEY=$("$python" "$root/scripts/clients.py" key)
+export CLIPSYNC_UPDATE_KEY
 log=$CLIPSYNC_CONFIG_DIR/clipsync.log
 
 cleanup() {
@@ -46,7 +51,7 @@ wait_for() { # <说明> <命令...>：最多等 60 秒
 }
 publish() { # <版本号>
   mkdir -p "$(dirname "$manifest")"
-  "$python" "$root/scripts/clients.py" manifest "$client-v$1" "$client" "$release" > "$manifest"
+  "$python" "$root/scripts/clients.py" signed "$client-v$1" "$client" "$release" > "$manifest"
 }
 says() { # <预期输出> <命令...>
   local expected=$1
@@ -100,9 +105,20 @@ check "already the latest version" says "已是最新版本 $current" "$app/$nam
 publish 99.0.0
 check "a new version is found" says "有新版本 99.0.0，当前是 $current" "$app/$name" update --check
 
-sed -i -E 's/[0-9a-f]{60}/&x/; s/([0-9a-f]{60}x[0-9a-f]{3})[0-9a-f]/\1/' "$manifest"
+sed -i 's/99\.0\.0/99.0.1/g' "$manifest"
+check "changed update data is rejected" says "签名无效" "$app/$name" update --check
+check "it is not installed either" says "签名无效" "$app/$name" update
+(UPDATE_SIGNING_KEY=$(openssl genpkey -algorithm ed25519) publish 99.0.0)
+check "update data signed by someone else is rejected" says "签名无效" "$app/$name" update
+publish 99.0.0
+check "only the built-in key counts outside tests" says "签名无效" env -u CLIPSYNC_UPDATE_KEY "$app/$name" update
+check "nothing was replaced" untouched
+
+# 更新信息是在此之前签名的，所以其中的校验和对不上。
+for archive in "$release"/*; do printf 'x' >> "$archive"; done
 check "a damaged download is rejected" says "校验失败，没有安装" "$app/$name" update
 check "nothing was replaced" untouched
+for archive in "$release"/*; do truncate -s -1 "$archive"; done
 
 publish 99.0.0
 if [ "${OS:-}" = Windows_NT ]; then

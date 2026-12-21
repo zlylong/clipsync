@@ -11,3 +11,5 @@ local.properties
 *.p12
 *.keystore
 *.log
+__pycache__/
+*.pem

@@ -2,11 +2,16 @@
 """决定构建和发布哪些客户端。各端分开发布，没有改动的不打包。由 CI 执行。
 
 clients.py plan                               输出本次需要构建的部分
-clients.py manifest <标签> <客户端> <文件夹>    输出该客户端的更新信息
+clients.py signed <标签> <客户端> <文件夹>      输出该客户端带签名的更新信息
+clients.py key                                输出签名密钥的公钥
 clients.py publish <标签> <文件夹>              创建 GitHub Release，并更新“最新版本”页面
 
 标签的写法：windows-v1.2.3、linux-v1.2.3 或 android-v1.2.3；v1.2.3 表示三端一起发布。
+
+电脑端只安装带签名的更新。签名用的 Ed25519 私钥（PEM）放在环境变量 UPDATE_SIGNING_KEY 中，
+对应的公钥写在 client/src/update.rs 里。Android 由系统检查 APK 的签名。
 """
+import base64
 import hashlib
 import json
 import os
@@ -46,6 +51,9 @@ VERSIONS = {
     "client/Cargo.toml": r"version = ",
     "android/app/build.gradle.kts": r"\s*version(Code|Name) = ",
 }
+# 这几端的更新信息要签名。
+SIGNED = ["windows", "linux"]
+SIGNING_KEY = "UPDATE_SIGNING_KEY"
 # 固定不变的发布页，存放各端的最新版本信息，客户端从这里检查更新。
 LATEST = "updates"
 
@@ -114,6 +122,42 @@ def manifest(tag, files):
     return json.dumps({"version": parse_tag(tag)[1], "tag": tag, "files": sums}, indent=2) + "\n"
 
 
+def openssl(folder, *arguments):
+    """运行 openssl，返回它的输出。参数中的 KEY 换成签名密钥所在的文件。"""
+    key = folder / "key.pem"
+    if not os.environ.get(SIGNING_KEY):
+        sys.exit(f"缺少签名密钥 {SIGNING_KEY}")
+    key.touch(mode=0o600)
+    key.write_text(os.environ[SIGNING_KEY].strip() + "\n", "ascii")
+    command = ["openssl", *(str(key) if argument == "KEY" else argument for argument in arguments)]
+    return subprocess.run(command, check=True, stdout=subprocess.PIPE).stdout
+
+
+def public_key():
+    with tempfile.TemporaryDirectory() as temporary:
+        # 公钥在这种写法的最后 32 个字节。
+        return openssl(pathlib.Path(temporary), "pkey", "-in", "KEY", "-pubout", "-outform", "DER")[-32:].hex()
+
+
+def signed(text):
+    """版本信息和签名放在同一个文件里，这样总是一起更换。"""
+    with tempfile.TemporaryDirectory() as temporary:
+        folder = pathlib.Path(temporary)
+        (folder / "manifest").write_bytes(text.encode())
+        signature = openssl(folder, "pkeyutl", "-sign", "-rawin", "-inkey", "KEY", "-in", str(folder / "manifest"))
+    if len(signature) != 64:
+        sys.exit("签名密钥不是 Ed25519")
+    return json.dumps({"manifest": text, "signature": base64.b64encode(signature).decode()}, indent=2) + "\n"
+
+
+def check_key():
+    """用错密钥的话，已安装的客户端会拒绝所有更新，所以发布之前先核对。"""
+    source = (ROOT / "client/src/update.rs").read_text("utf-8")
+    keys = re.findall(r'"([0-9a-f]{64})"', re.search(r"const KEYS: [^=]*= \[(.*?)\];", source, re.S)[1])
+    if public_key() not in keys:
+        sys.exit(f"{SIGNING_KEY} 与 client/src/update.rs 中的公钥不一致")
+
+
 def latest_notes(folder, address):
     rows = ["各端分开发布，这里总是列出每一端的最新版本。", "", "| 系统 | 版本 | 下载 |", "| --- | --- | --- |"]
     for client, name in NAMES.items():
@@ -131,6 +175,8 @@ def publish(tag, folder):
     for client in clients:
         if not files[client]:
             sys.exit(f"缺少 {NAMES[client]} 的安装包")
+    if set(clients) & set(SIGNED):
+        check_key()
     title = f"ClipSync {version}" + (f"（{NAMES[clients[0]]}）" if len(clients) == 1 else "")
     every = [str(file) for client in clients for file in files[client]]
     run("gh", "release", "create", tag, *every, "--title", title, "--generate-notes", "--latest=false")
@@ -138,7 +184,11 @@ def publish(tag, folder):
     with tempfile.TemporaryDirectory() as temporary:
         folder = pathlib.Path(temporary)
         for client in clients:
-            (folder / f"{client}.json").write_text(manifest(tag, files[client]), "utf-8")
+            text = manifest(tag, files[client])
+            # 1.3.3 及更早的电脑端读没有签名的这一份。
+            (folder / f"{client}.json").write_text(text, "utf-8")
+            if client in SIGNED:
+                (folder / f"{client}.signed.json").write_text(signed(text), "utf-8")
         if len(clients) == len(NAMES):
             # 1.1.0 的客户端只认识这个文件，并且要求三端在同一个版本中。
             (folder / "update.json").write_text(manifest(tag, sum(files.values(), [])), "utf-8")
@@ -157,8 +207,10 @@ if __name__ == "__main__":
     match sys.argv[1:]:
         case ["plan"]:
             plan()
-        case ["manifest", tag, client, folder]:
-            sys.stdout.write(manifest(tag, packages(client, folder)))
+        case ["signed", tag, client, folder]:
+            sys.stdout.write(signed(manifest(tag, packages(client, folder))))
+        case ["key"]:
+            print(public_key())
         case ["publish", tag, folder]:
             publish(tag, folder)
         case _:
