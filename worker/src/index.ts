@@ -4,6 +4,7 @@ export interface Env {
   ROOMS: DurableObjectNamespace<Room>;
   CLIP_TTL_SECONDS?: string;
   FILE_TTL_SECONDS?: string;
+  DEVICE_TTL_SECONDS?: string;
   /** 可选：逗号分隔的房间 ID。设置后只有这些房间可以使用本中转。 */
   ALLOWED_ROOMS?: string;
 }
@@ -56,8 +57,8 @@ const MAX_INFO = 16_384;
 const MAX_DEVICE_INFO = 2048;
 /** 每个房间记住的设备数；超出时忘掉最久没有上线的。 */
 const MAX_KNOWN_DEVICES = 64;
-/** 这么久没有上线的设备不再列出。 */
-const DEVICE_TTL_MS = 30 * 24 * 3600 * 1000;
+/** 默认 7 天没有上线的设备不再列出，例如已经卸载的。 */
+const DEFAULT_DEVICE_TTL_SECONDS = 7 * 24 * 3600;
 /** 每个房间暂存的文件总量。免费套餐中一个 Durable Object 最多存 1 GB。 */
 const ROOM_QUOTA = 500_000_000;
 
@@ -203,7 +204,7 @@ export class Room extends DurableObject<Env> {
       "DELETE FROM devices WHERE dev NOT IN (SELECT dev FROM devices ORDER BY seen DESC LIMIT ?)",
       MAX_KNOWN_DEVICES,
     );
-    await this.cleanUpAt(now + DEVICE_TTL_MS);
+    await this.cleanUpAt(now + this.deviceTtl());
     this.broadcast({ t: "device", dev: hello.dev, n: hello.n, c: hello.c, online: true, seen: now }, ws);
     if (previous && previous !== hello.dev) this.wentOffline(previous, ws);
   }
@@ -238,7 +239,7 @@ export class Room extends DurableObject<Env> {
   private knownDevices(now: number): object[] {
     const online = this.onlineDevices();
     return this.ctx.storage.sql
-      .exec<DeviceRow>("SELECT dev, n, c, seen FROM devices WHERE seen > ? ORDER BY seen DESC", now - DEVICE_TTL_MS)
+      .exec<DeviceRow>("SELECT dev, n, c, seen FROM devices WHERE seen > ? ORDER BY seen DESC", now - this.deviceTtl())
       .toArray()
       .map((row) => ({ ...row, online: online.has(row.dev) }));
   }
@@ -369,6 +370,11 @@ export class Room extends DurableObject<Env> {
 
   // ---- 过期清理 ----
 
+  /** 设备离线这么久（毫秒）后从列表中删除。 */
+  private deviceTtl(): number {
+    return deviceTtlSeconds(this.env.DEVICE_TTL_SECONDS) * 1000;
+  }
+
   /** 已有更早的闹钟时不必改动：它触发后会为剩下的内容重新安排。 */
   private async cleanUpAt(time: number): Promise<void> {
     const alarm = await this.ctx.storage.getAlarm();
@@ -387,11 +393,11 @@ export class Room extends DurableObject<Env> {
     }
     // 一直在线的设备不算过期。
     for (const dev of this.onlineDevices()) sql.exec("UPDATE devices SET seen = ? WHERE dev = ?", now, dev);
-    sql.exec("DELETE FROM devices WHERE seen <= ?", now - DEVICE_TTL_MS);
+    sql.exec("DELETE FROM devices WHERE seen <= ?", now - this.deviceTtl());
 
     const { next } = sql.exec<{ next: number | null }>("SELECT MIN(expires) AS next FROM files").one();
     const { oldest } = sql.exec<{ oldest: number | null }>("SELECT MIN(seen) AS oldest FROM devices").one();
-    const forget = oldest === null ? null : oldest + DEVICE_TTL_MS;
+    const forget = oldest === null ? null : oldest + this.deviceTtl();
     const times = [next, latest?.expires, forget].filter((time) => typeof time === "number");
     if (times.length > 0) {
       await this.ctx.storage.setAlarm(Math.min(...times));
@@ -458,6 +464,12 @@ export function parseFileInfo(message: string): FileInfo | null {
 export function ttlSeconds(raw: string | undefined): number {
   const ttl = Number(raw ?? DEFAULT_TTL_SECONDS);
   return Number.isFinite(ttl) && ttl >= 0 ? ttl : DEFAULT_TTL_SECONDS;
+}
+
+/** 设备至少要记住一段时间，否则刚断开就会从列表中消失。 */
+export function deviceTtlSeconds(raw: string | undefined): number {
+  const ttl = Number(raw ?? DEFAULT_DEVICE_TTL_SECONDS);
+  return Number.isFinite(ttl) && ttl > 0 ? ttl : DEFAULT_DEVICE_TTL_SECONDS;
 }
 
 async function sha256Hex(text: string): Promise<string> {

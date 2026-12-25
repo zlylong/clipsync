@@ -6,6 +6,8 @@ import WebSocket from "ws";
 
 const BASE = process.env.RELAY_URL ?? "http://127.0.0.1:8787";
 const WS = BASE.replace(/^http/, "ws") + "/ws";
+/** 另一个把 DEVICE_TTL_SECONDS 设为 2 的中转，用来测试设备过期；没有时跳过。 */
+const SHORT_TTL = process.env.SHORT_DEVICE_TTL_URL;
 const newToken = () => randomBytes(32).toString("base64url");
 const newClip = () => ({
   t: "clip",
@@ -15,8 +17,8 @@ const newClip = () => ({
 });
 
 /** 打开连接，并把收到的帧排队，避免漏掉紧跟握手而来的消息。 */
-async function open(token) {
-  const ws = new WebSocket(WS, { headers: { Authorization: `Bearer ${token}` } });
+async function open(token, url = WS) {
+  const ws = new WebSocket(url, { headers: { Authorization: `Bearer ${token}` } });
   const queue = [];
   const waiters = [];
   ws.on("message", (data) => {
@@ -240,6 +242,24 @@ test("accepts an empty file and keeps only the latest image", async () => {
   }
   assert.equal(await get(first, 0), 404);
   assert.equal((await get(second, 0)).length, 10);
+});
+
+test("forgets devices that stay offline", { skip: !SHORT_TTL && "SHORT_DEVICE_TTL_URL is not set" }, async () => {
+  const url = SHORT_TTL.replace(/^http/, "ws") + "/ws";
+  const token = newToken();
+  const [gone, stays] = [newDevice(), newDevice()];
+  const b = await open(token, url);
+  b.send(newHello(stays));
+  const a = await open(token, url);
+  a.send(newHello(gone));
+  assert.equal(JSON.parse(await b.next()).online, true);
+  a.ws.close();
+  assert.equal(JSON.parse(await b.next()).online, false);
+  await new Promise((resolve) => setTimeout(resolve, 3000));
+  // 一直在线的设备不会过期，离线超过 2 秒的不再列出。
+  const c = await open(token, url);
+  assert.deepEqual(c.devices.map((d) => [d.dev, d.online]), [[stays, true]]);
+  for (const p of [b, c]) p.ws.terminate();
 });
 
 test("rejects invalid uploads", async () => {

@@ -53,9 +53,14 @@ jobs:
       - name: Test against wrangler dev
         run: |
           npx wrangler dev --port 8787 > wrangler.log 2>&1 &
-          timeout 90 bash -c 'until curl -sf http://127.0.0.1:8787/ > /dev/null; do sleep 1; done' \
-            || { cat wrangler.log; exit 1; }
-          npm test || { cat wrangler.log; exit 1; }
+          # 第二个中转让设备 2 秒后过期，用来测试清理。
+          npx wrangler dev --port 8789 --inspector-port 9230 --persist-to .wrangler/short \
+            --var DEVICE_TTL_SECONDS:2 > wrangler-short.log 2>&1 &
+          for port in 8787 8789; do
+            timeout 90 bash -c "until curl -sf http://127.0.0.1:$port/ > /dev/null; do sleep 1; done" \
+              || { cat wrangler.log wrangler-short.log; exit 1; }
+          done
+          SHORT_DEVICE_TTL_URL=http://127.0.0.1:8789 npm test || { cat wrangler.log wrangler-short.log; exit 1; }
 
   client:
     name: Client (${{ matrix.name }})
