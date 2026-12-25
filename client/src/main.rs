@@ -3,8 +3,8 @@ use std::process::ExitCode;
 
 use anyhow::{bail, Context, Result};
 use clipsync_core::config::{config_path, Config};
-use clipsync_core::protocol::{decode_key, Keys};
-use clipsync_core::{autostart, files, instance, update};
+use clipsync_core::protocol::{decode_key, now_ms, resolve_devices, Device, Keys};
+use clipsync_core::{autostart, files, instance, sync, update};
 use qrcode::render::unicode::Dense1x2;
 use qrcode::QrCode;
 
@@ -14,7 +14,9 @@ clipsync - 端到端加密的剪贴板同步
 用法：
   clipsync init <服务器地址> [--force]   在第一台设备上生成密钥
   clipsync pair <配对链接> [--force]     在其他设备上加入
-  clipsync send <文件>...                发送文件到其他设备（每个不超过 100 MB）
+  clipsync send [--to 设备]... <文件>... 发送文件（每个不超过 100 MB），默认发给所有设备；
+                                         --to 后面写设备名称，可以写多次
+  clipsync devices                       列出其他设备
   clipsync folder [路径]                 查看或更改收到的文件存放在哪里
   clipsync link                          再次显示配对链接和二维码
   clipsync room                          显示房间 ID（用于 Worker 的 ALLOWED_ROOMS）
@@ -42,7 +44,8 @@ fn execute() -> Result<()> {
         ["init", server, "--force"] => init(server, true),
         ["pair", link] => pair(link, false),
         ["pair", link, "--force"] => pair(link, true),
-        ["send", files @ ..] if !files.is_empty() => send(files),
+        ["send", rest @ ..] if !rest.is_empty() => send(rest),
+        ["devices"] => list_devices(),
         ["folder"] => {
             println!("{}", Config::load()?.folder()?.display());
             Ok(())
@@ -108,13 +111,28 @@ fn pair(link: &str, force: bool) -> Result<()> {
     Ok(())
 }
 
-fn send(paths: &[&str]) -> Result<()> {
-    let relay = files::Relay::new(&Config::load()?)?;
+fn send(args: &[&str]) -> Result<()> {
+    let mut names = Vec::new();
+    let mut paths = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if *arg == "--to" {
+            names.push(*args.next().context("--to 后面缺少设备名称")?);
+        } else {
+            paths.push(*arg);
+        }
+    }
+    if paths.is_empty() {
+        bail!("没有要发送的文件\n\n{USAGE}");
+    }
+    let config = Config::load()?;
+    let to = if names.is_empty() { Vec::new() } else { resolve_devices(&sync::devices(&config)?, &names)? };
+    let relay = files::Relay::new(&config)?;
     let mut failed = 0;
     for path in paths {
         let path = Path::new(path);
         let name = files::file_name(path);
-        match relay.send_file(path, &|percent| eprint!("\r{name}：{percent}%")) {
+        match relay.send_file(path, &to, &|percent| eprint!("\r{name}：{percent}%")) {
             Ok(bytes) => eprintln!("\r{name}：已发送 {bytes} 字节"),
             Err(error) => {
                 eprintln!("\r{name}：未发送，{error:#}");
@@ -126,6 +144,39 @@ fn send(paths: &[&str]) -> Result<()> {
         bail!("{failed} 个文件未发送");
     }
     Ok(())
+}
+
+fn list_devices() -> Result<()> {
+    let devices = sync::devices(&Config::load()?)?;
+    if devices.is_empty() {
+        println!("还没有其他设备连接过这个中转（30 天内）");
+    }
+    for device in &devices {
+        println!("{}  {}  {}  {}", device.name, os_name(&device.os), status(device), device.id);
+    }
+    Ok(())
+}
+
+fn os_name(os: &str) -> &str {
+    match os {
+        "windows" => "Windows",
+        "linux" => "Linux",
+        "android" => "Android",
+        _ => "未知系统",
+    }
+}
+
+fn status(device: &Device) -> String {
+    if device.online {
+        return "在线".into();
+    }
+    let minutes = now_ms().saturating_sub(device.seen) / 60_000;
+    match minutes {
+        0 => "刚刚在线".into(),
+        1..=59 => format!("{minutes} 分钟前在线"),
+        60..=1439 => format!("{} 小时前在线", minutes / 60),
+        _ => format!("{} 天前在线", minutes / 1440),
+    }
 }
 
 fn update(install: bool) -> Result<()> {

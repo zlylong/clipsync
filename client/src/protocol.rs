@@ -18,6 +18,8 @@ pub const MAX_FRAME: usize = 1_000_000;
 pub const MAX_FILE: u64 = 100_000_000;
 /// 文件每块的明文大小。
 pub const CHUNK: usize = 1024 * 1024;
+/// 本机的系统，随设备信息发送。
+pub const OS: &str = if cfg!(windows) { "windows" } else { "linux" };
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Frame {
@@ -51,7 +53,54 @@ pub struct Meta {
     pub from: String,
     pub name: String,
     pub size: u64,
+    /// 接收设备的标识；为空表示所有设备。旧版本不认识这一项，总是接收。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub to: Vec<String>,
 }
+
+/// 随设备信息一起加密的内容。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    pub name: String,
+    /// windows、linux 或 android。
+    #[serde(default)]
+    pub os: String,
+}
+
+/// 中转转发的一台设备的信息。
+#[derive(Debug, Deserialize)]
+pub struct DeviceFrame {
+    /// 设备的随机标识，即文件信息中的 `from`。
+    pub dev: String,
+    pub n: String,
+    pub c: String,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub seen: u64,
+}
+
+/// 连接后中转先发来的已知设备列表。
+#[derive(Debug, Deserialize)]
+pub struct DeviceList {
+    pub t: String,
+    #[serde(default)]
+    pub list: Vec<DeviceFrame>,
+}
+
+/// 一台其他设备。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+    pub os: String,
+    pub online: bool,
+    /// 最后在线的时间（Unix 毫秒）；在线时是这次上线的时间。
+    pub seen: u64,
+}
+
+/// 设备名称在界面中最多显示这么多个字符。
+pub const MAX_DEVICE_NAME: usize = 40;
 
 pub struct Keys {
     /// 连接中转时使用的令牌；无法由它反推出加密密钥。
@@ -98,6 +147,26 @@ impl Keys {
         Ok(serde_json::from_slice(&self.open_frame(&frame.id, frame)?)?)
     }
 
+    /// 本机的信息，连接中转后发送。名称等内容加密，中转只看到随机标识。
+    pub fn hello(&self, dev: &str, info: &DeviceInfo) -> Result<String> {
+        let nonce = random::<12>()?;
+        let sealed = self.encrypt(&device_label(dev), &nonce, &serde_json::to_vec(info)?)?;
+        let frame = serde_json::json!({
+            "t": "hello",
+            "dev": dev,
+            "n": URL_SAFE_NO_PAD.encode(nonce),
+            "c": URL_SAFE_NO_PAD.encode(sealed),
+        });
+        Ok(frame.to_string())
+    }
+
+    pub fn open_device(&self, frame: &DeviceFrame) -> Result<Device> {
+        let plain = self.open_parts(&device_label(&frame.dev), &frame.n, &frame.c)?;
+        let info: DeviceInfo = serde_json::from_slice(&plain)?;
+        let name: String = info.name.trim().chars().take(MAX_DEVICE_NAME).collect();
+        Ok(Device { id: frame.dev.clone(), name, os: info.os, online: frame.online, seen: frame.seen })
+    }
+
     /// 加密文件信息，返回 base64url 编码的 nonce 和密文。
     pub fn seal_meta(&self, id: &str, meta: &Meta) -> Result<(String, String)> {
         let nonce = random::<12>()?;
@@ -123,11 +192,15 @@ impl Keys {
     }
 
     fn open_frame(&self, label: &str, frame: &Frame) -> Result<Vec<u8>> {
-        let nonce = URL_SAFE_NO_PAD.decode(&frame.n)?;
+        self.open_parts(label, &frame.n, &frame.c)
+    }
+
+    fn open_parts(&self, label: &str, n: &str, c: &str) -> Result<Vec<u8>> {
+        let nonce = URL_SAFE_NO_PAD.decode(n)?;
         if nonce.len() != 12 {
             bail!("nonce 长度错误");
         }
-        self.decrypt(label, &nonce, &URL_SAFE_NO_PAD.decode(&frame.c)?)
+        self.decrypt(label, &nonce, &URL_SAFE_NO_PAD.decode(c)?)
     }
 
     fn decrypt(&self, label: &str, nonce: &[u8], sealed: &[u8]) -> Result<Vec<u8>> {
@@ -145,6 +218,40 @@ impl Keys {
 
 fn meta_label(id: &str) -> String {
     format!("{id}/meta")
+}
+
+/// 把设备标识纳入校验，中转无法把一台设备的名称换给另一台。
+fn device_label(dev: &str) -> String {
+    format!("{dev}/device")
+}
+
+/// 在线的在前，再按名称排列。
+pub fn sort_devices(devices: &mut [Device]) {
+    devices.sort_by(|a, b| b.online.cmp(&a.online).then_with(|| a.name.cmp(&b.name)));
+}
+
+/// 按名称（不区分英文大小写）或标识找到设备，返回它们的标识。
+pub fn resolve_devices(devices: &[Device], names: &[&str]) -> Result<Vec<String>> {
+    names
+        .iter()
+        .map(|name| {
+            let name = name.trim();
+            let by_id: Vec<&Device> = devices.iter().filter(|device| device.id == name).collect();
+            let found = if by_id.is_empty() {
+                devices.iter().filter(|device| device.name.to_lowercase() == name.to_lowercase()).collect()
+            } else {
+                by_id
+            };
+            match found.as_slice() {
+                [device] => Ok(device.id.clone()),
+                [] => bail!("没有名为“{name}”的设备，可以用 clipsync devices 查看"),
+                several => {
+                    let ids: Vec<&str> = several.iter().map(|device| device.id.as_str()).collect();
+                    bail!("有 {} 台设备名为“{name}”，请改用设备标识：{}", ids.len(), ids.join("、"))
+                }
+            }
+        })
+        .collect()
 }
 
 pub fn chunk_count(size: u64) -> u64 {
@@ -275,4 +382,57 @@ mod tests {
         let chunk = CHUNK as u64;
         assert_eq!([0, 1, chunk, chunk + 1, MAX_FILE].map(chunk_count), [0, 1, 1, 2, 96]);
     }
+
+    fn device(id: &str, name: &str, online: bool) -> Device {
+        Device { id: id.into(), name: name.into(), os: OS.into(), online, seen: 1 }
+    }
+
+    #[test]
+    fn device_information_is_bound_to_the_device() {
+        let keys = keys();
+        let info = DeviceInfo { name: "  办公室电脑  ".into(), os: "windows".into() };
+        let hello: serde_json::Value = serde_json::from_str(&keys.hello(ID, &info).unwrap()).unwrap();
+        assert_eq!(hello["t"], "hello");
+        assert_eq!(hello["dev"], ID);
+        let frame = |dev: &str| DeviceFrame {
+            dev: dev.into(),
+            n: hello["n"].as_str().unwrap().into(),
+            c: hello["c"].as_str().unwrap().into(),
+            online: true,
+            seen: 5,
+        };
+        let device = keys.open_device(&frame(ID)).unwrap();
+        assert_eq!(device, Device { id: ID.into(), name: "办公室电脑".into(), os: "windows".into(), online: true, seen: 5 });
+        // 中转把这份信息说成另一台设备的，无法通过校验。
+        assert!(keys.open_device(&frame("ffeeddccbbaa99887766554433221100")).is_err());
+    }
+
+    #[test]
+    fn file_information_names_its_recipients() {
+        let keys = keys();
+        let mut meta = Meta { ts: 1, dev: "a".into(), from: "b".into(), name: "x".into(), size: 0, to: vec![] };
+        let (n, c) = keys.seal_meta(ID, &meta).unwrap();
+        let frame = Frame { t: "file".into(), id: ID.into(), n, c, replay: false };
+        assert_eq!(keys.open_meta(&frame).unwrap(), meta);
+        // 发给所有设备时不写这一项，与旧版本相同。
+        assert!(!serde_json::to_string(&meta).unwrap().contains("\"to\""));
+        meta.to = vec!["c".into()];
+        let (n, c) = keys.seal_meta(ID, &meta).unwrap();
+        let frame = Frame { t: "file".into(), id: ID.into(), n, c, replay: false };
+        assert_eq!(keys.open_meta(&frame).unwrap().to, vec!["c".to_string()]);
+    }
+
+    #[test]
+    fn finds_devices_by_name_or_id() {
+        let devices = [device("1111111111111111", "Laptop", true), device("2222222222222222", "手机", false), device("3333333333333333", "手机", true)];
+        assert_eq!(resolve_devices(&devices, &["laptop", " LAPTOP "]).unwrap(), ["1111111111111111", "1111111111111111"]);
+        assert_eq!(resolve_devices(&devices, &["3333333333333333"]).unwrap(), ["3333333333333333"]);
+        assert!(resolve_devices(&devices, &["手机"]).unwrap_err().to_string().contains("2222222222222222"));
+        assert!(resolve_devices(&devices, &["平板"]).is_err());
+        let mut sorted = devices.to_vec();
+        sort_devices(&mut sorted);
+        let order: Vec<&str> = sorted.iter().map(|device| device.id.as_str()).collect();
+        assert_eq!(order, ["1111111111111111", "3333333333333333", "2222222222222222"]);
+    }
+
 }

@@ -140,8 +140,8 @@ impl Relay {
         bail!(Rejected(reason))
     }
 
-    /// 上传一个文件，`progress` 的参数是百分比。返回文件大小。
-    pub fn send_file(&self, path: &Path, progress: &dyn Fn(u8)) -> Result<u64> {
+    /// 上传一个文件，`to` 是接收设备的标识，为空表示所有设备。`progress` 的参数是百分比。返回文件大小。
+    pub fn send_file(&self, path: &Path, to: &[String], progress: &dyn Fn(u8)) -> Result<u64> {
         let mut file = File::open(path).context("无法打开文件")?;
         let info = file.metadata()?;
         if !info.is_file() {
@@ -150,7 +150,7 @@ impl Relay {
         if info.len() > MAX_FILE {
             bail!("文件超过 {} MB 的上限", MAX_FILE / 1_000_000);
         }
-        self.send("file", file_name(path), info.len(), now_ms(), &mut file, progress, &|| true)?;
+        self.send("file", file_name(path), info.len(), now_ms(), to, &mut file, progress, &|| true)?;
         Ok(info.len())
     }
 
@@ -160,7 +160,7 @@ impl Relay {
             bail!(Rejected(format!("图片超过 {} MB 的上限", MAX_FILE / 1_000_000)));
         }
         let size = png.len() as u64;
-        self.send("image", "image.png".into(), size, ts, &mut &png[..], &|_| {}, wanted)
+        self.send("image", "image.png".into(), size, ts, &[], &mut &png[..], &|_| {}, wanted)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -170,6 +170,7 @@ impl Relay {
         name: String,
         size: u64,
         ts: u64,
+        to: &[String],
         data: &mut dyn Read,
         progress: &dyn Fn(u8),
         wanted: &dyn Fn() -> bool,
@@ -187,7 +188,7 @@ impl Relay {
                 bail!(Rejected("剪贴板已有更新的内容".into()));
             }
         }
-        let meta = Meta { ts, dev: self.device.clone(), from: self.id.clone(), name, size };
+        let meta = Meta { ts, dev: self.device.clone(), from: self.id.clone(), name, size, to: to.to_vec() };
         let (n, c) = self.keys.seal_meta(&id, &meta)?;
         let info = json!({ "t": kind, "n": n, "c": c, "chunks": count });
         self.upload("POST", &id, info.to_string().as_bytes())

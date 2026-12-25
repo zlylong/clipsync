@@ -38,8 +38,24 @@ async function open(token) {
         resolve(text);
       });
     });
-  return { ws, next, send: (value) => ws.send(typeof value === "string" ? value : JSON.stringify(value)) };
+  // 中转总是先发来已知设备的列表。
+  const first = JSON.parse(await next());
+  assert.equal(first.t, "devices");
+  return {
+    ws,
+    next,
+    devices: first.list,
+    send: (value) => ws.send(typeof value === "string" ? value : JSON.stringify(value)),
+  };
 }
+
+const newDevice = () => randomBytes(16).toString("base64url");
+const newHello = (dev) => ({
+  t: "hello",
+  dev,
+  n: randomBytes(12).toString("base64url"),
+  c: randomBytes(48).toString("base64url"),
+});
 
 test("health check", async () => {
   assert.equal((await fetch(BASE)).status, 200);
@@ -89,6 +105,70 @@ test("keeps rooms separate", async () => {
   assert.equal(await b.next(), "pong"); // 若发生串房，这里会先收到 clip
   a.ws.terminate();
   b.ws.terminate();
+});
+
+test("tells devices about each other", async () => {
+  const token = newToken();
+  const a = await open(token);
+  assert.deepEqual(a.devices, []);
+  const helloA = newHello(newDevice());
+  a.send(helloA);
+
+  const b = await open(token);
+  assert.equal(b.devices.length, 1);
+  const [listed] = b.devices;
+  assert.deepEqual({ dev: listed.dev, n: listed.n, c: listed.c, online: listed.online }, {
+    dev: helloA.dev,
+    n: helloA.n,
+    c: helloA.c,
+    online: true,
+  });
+  assert.ok(typeof listed.seen === "number");
+
+  const helloB = newHello(newDevice());
+  b.send(helloB);
+  const announced = JSON.parse(await a.next());
+  assert.deepEqual({ ...announced, seen: 0 }, { t: "device", dev: helloB.dev, n: helloB.n, c: helloB.c, online: true, seen: 0 });
+
+  // 改名：同一台设备再发一次。
+  const renamed = { ...newHello(helloB.dev) };
+  b.send(renamed);
+  assert.equal(JSON.parse(await a.next()).c, renamed.c);
+
+  // 断开后，其他设备得知它已离线，之后加入的设备仍能看到它。
+  b.ws.close();
+  const gone = JSON.parse(await a.next());
+  assert.equal(gone.t, "device");
+  assert.equal(gone.dev, helloB.dev);
+  assert.equal(gone.online, false);
+  assert.equal(gone.c, renamed.c);
+
+  const c = await open(token);
+  const byDevice = Object.fromEntries(c.devices.map((d) => [d.dev, d.online]));
+  assert.deepEqual(byDevice, { [helloA.dev]: true, [helloB.dev]: false });
+
+  // 同一台设备的两个连接：断开一个时仍算在线。
+  const a2 = await open(token);
+  a2.send(helloA);
+  await c.next();
+  a2.ws.close();
+  c.send("ping");
+  assert.equal(await c.next(), "pong");
+  for (const peer of [a, c]) peer.ws.terminate();
+});
+
+test("rejects malformed device information", async () => {
+  for (const hello of [
+    { ...newHello("short") },
+    { ...newHello(newDevice()), n: "x" },
+    { ...newHello(newDevice()), c: "a".repeat(3000) },
+    { ...newHello(newDevice()), c: "not base64!" },
+  ]) {
+    const a = await open(newToken());
+    const closed = new Promise((resolve) => a.ws.once("close", resolve));
+    a.send(hello);
+    assert.equal(await closed, 1008);
+  }
 });
 
 test("closes on malformed frames", async () => {

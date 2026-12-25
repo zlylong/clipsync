@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use qrcode::{Color, QrCode};
@@ -32,7 +32,7 @@ use crate::clipboard::SystemClipboard;
 use crate::config::{cache_dir, config_dir, config_path, Config};
 use crate::icon::{self, Style};
 use crate::log::log;
-use crate::protocol::now_ms;
+use crate::protocol::{now_ms, Device, MAX_DEVICE_NAME};
 use crate::update::{self, Release};
 #[cfg(windows)]
 use crate::explorer as file_manager;
@@ -49,9 +49,10 @@ const SMALLEST_WINDOW: LogicalSize<f64> = LogicalSize::new(340.0, 320.0);
 const SCREEN_MARGIN: f64 = 100.0;
 const TRAY_ICON_SIZE: u32 = 32;
 const WINDOW_ICON_SIZE: u32 = 64;
-const MAX_DEVICE_NAME: usize = 40;
 /// 更大的文件要传一会儿，开始发送时就给出提示。
 const LARGE_FILE: u64 = 10_000_000;
+/// 刚启动时还不知道有哪些设备，最多等这么久再决定是否询问发给谁。
+const DEVICE_LIST_WAIT: Duration = Duration::from_secs(5);
 
 enum UserEvent {
     Show,
@@ -104,6 +105,10 @@ enum Command {
     ChooseFolder,
     /// 检查新版本；已经发现时开始更新。
     Update,
+    /// 把等待选择的文件发给这些设备；为空表示所有设备。
+    SendTo { to: Vec<String> },
+    /// 不发送等待选择的文件。
+    CancelSend,
 }
 
 #[derive(Clone, PartialEq)]
@@ -191,6 +196,10 @@ struct PageState<'a> {
     folder: String,
     last: Option<&'a Activity>,
     transfer: Option<&'a Transfer>,
+    /// 其他设备；中转不支持时为空。
+    devices: &'a [Device],
+    /// 等待选择接收设备的文件名。
+    outgoing: Vec<String>,
     version: &'a str,
     /// 可以更新到的版本。
     update: Option<&'a str>,
@@ -223,7 +232,16 @@ struct App {
     status: Status,
     last: Option<Activity>,
     transfer: Option<Transfer>,
-    uploads: Sender<(Config, PathBuf)>,
+    /// 文件、接收设备（为空表示所有设备）。
+    uploads: Sender<(Config, PathBuf, Vec<String>)>,
+    devices: Vec<Device>,
+    /// 本次同步已收到过设备列表。
+    devices_listed: bool,
+    /// 从右键菜单发来、还在等设备列表的文件，以及开始等待的时间。
+    queued: Vec<PathBuf>,
+    queued_since: Option<Instant>,
+    /// 正在询问发给哪台设备的文件。
+    outgoing: Vec<PathBuf>,
     update: Option<Release>,
     updating: bool,
     /// 是否自动检查新版本，供后台线程读取。
@@ -302,6 +320,11 @@ fn run_with(guard: instance::Guard, tray_only: bool) -> Result<()> {
         menu: file_manager::is_menu_enabled(),
         transfer: None,
         uploads: start_uploader(&proxy),
+        devices: Vec::new(),
+        devices_listed: false,
+        queued: Vec::new(),
+        queued_since: None,
+        outgoing: Vec::new(),
         status: Status::Unpaired,
         last: None,
         stop: None,
@@ -343,7 +366,7 @@ fn run_with(guard: instance::Guard, tray_only: bool) -> Result<()> {
             Event::UserEvent(UserEvent::Page(message)) => app.page(&message),
             Event::UserEvent(UserEvent::Sync { generation, event }) => {
                 if generation == app.generation {
-                    app.sync_event(event);
+                    app.sync_event(event, target);
                 }
             }
             Event::UserEvent(UserEvent::Stopped { generation, error }) => {
@@ -377,11 +400,11 @@ fn forward_signal(
 }
 
 /// 依次发送文件的后台线程；不依赖同步连接，暂停时也能发送。
-fn start_uploader(proxy: &EventLoopProxy<UserEvent>) -> Sender<(Config, PathBuf)> {
+fn start_uploader(proxy: &EventLoopProxy<UserEvent>) -> Sender<(Config, PathBuf, Vec<String>)> {
     let proxy = proxy.clone();
-    let (sender, jobs) = mpsc::channel::<(Config, PathBuf)>();
+    let (sender, jobs) = mpsc::channel::<(Config, PathBuf, Vec<String>)>();
     std::thread::spawn(move || {
-        for (config, path) in jobs {
+        for (config, path, to) in jobs {
             let name = files::file_name(&path);
             let notify = |event| {
                 let _ = proxy.send_event(UserEvent::Upload(event));
@@ -390,7 +413,7 @@ fn start_uploader(proxy: &EventLoopProxy<UserEvent>) -> Sender<(Config, PathBuf)
                 notify(files::Event::Progress { name: name.clone(), sending: true, percent });
             };
             let result =
-                files::Relay::new(&config).and_then(|relay| relay.send_file(&path, &progress));
+                files::Relay::new(&config).and_then(|relay| relay.send_file(&path, &to, &progress));
             notify(match result {
                 Ok(bytes) => files::Event::Sent { name, bytes },
                 Err(error) => {
@@ -484,6 +507,7 @@ impl App {
     /// 停止当前的同步线程，并按最新配置重新开始。
     fn restart_sync(&mut self) {
         self.stop_sync();
+        self.devices_listed = false;
         self.status = match &self.config {
             None => Status::Unpaired,
             Some(config) if config.paused => Status::Paused,
@@ -518,7 +542,7 @@ impl App {
         }
     }
 
-    fn sync_event(&mut self, event: sync::Event) {
+    fn sync_event(&mut self, event: sync::Event, target: &EventLoopWindowTarget<UserEvent>) {
         match event {
             // 重试期间保留断线原因，避免图标来回闪烁。
             sync::Event::Connecting if matches!(self.status, Status::Waiting(_)) => return,
@@ -532,6 +556,11 @@ impl App {
                 self.last = Some(Activity::now(image_label(image), bytes as u64, Some(device)));
             }
             sync::Event::NotSent { reason } => self.balloon("复制的内容没有同步", &reason, true),
+            sync::Event::Devices(devices) => {
+                self.devices = devices;
+                self.devices_listed = true;
+                self.offer_files(target);
+            }
             sync::Event::File(event) => return self.file_event(event),
         }
         self.refresh();
@@ -542,18 +571,55 @@ impl App {
     fn send_queued(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
         let paths = outbox::take_queued();
         if paths.is_empty() {
-            return;
+            // 等设备列表的时间到了。
+            return self.offer_files(target);
         }
-        let Some(config) = &self.config else {
+        if self.config.is_none() {
             self.balloon("文件未发送", "这台电脑尚未配对", true);
             return self.show(target);
-        };
-        for path in paths {
-            if path.metadata().is_ok_and(|info| info.len() > LARGE_FILE) {
-                self.balloon("正在发送", &files::file_name(&path), false);
-            }
-            let _ = self.uploads.send((config.clone(), path));
         }
+        self.queued.extend(paths);
+        self.offer_files(target);
+    }
+
+    /// 有其他设备时询问发给谁。多选时文件陆续到达，都放进同一个选择框。
+    fn offer_files(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
+        let Some(config) = self.config.clone() else { return };
+        if self.queued.is_empty() {
+            self.queued_since = None;
+            return;
+        }
+        if !self.devices.is_empty() {
+            self.queued_since = None;
+            self.outgoing.append(&mut self.queued);
+            self.show(target);
+            return self.refresh();
+        }
+        // 刚启动的程序要等连上中转才知道有哪些设备。
+        let first = self.queued_since.is_none();
+        let since = *self.queued_since.get_or_insert_with(Instant::now);
+        if !self.devices_listed && self.stop.is_some() && since.elapsed() < DEVICE_LIST_WAIT {
+            if first {
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(DEVICE_LIST_WAIT);
+                    let _ = proxy.send_event(UserEvent::SendQueued);
+                });
+            }
+            return;
+        }
+        // 没有其他设备，或者中转不支持设备列表：与以前一样发给所有设备。
+        self.queued_since = None;
+        for path in std::mem::take(&mut self.queued) {
+            self.upload(&config, path, Vec::new());
+        }
+    }
+
+    fn upload(&self, config: &Config, path: PathBuf, to: Vec<String>) {
+        if path.metadata().is_ok_and(|info| info.len() > LARGE_FILE) {
+            self.balloon("正在发送", &files::file_name(&path), false);
+        }
+        let _ = self.uploads.send((config.clone(), path, to));
     }
 
     fn file_event(&mut self, event: files::Event) {
@@ -731,6 +797,8 @@ impl App {
                         .map_or_else(String::new, |folder| folder.display().to_string()),
                     last: self.last.as_ref(),
                     transfer: self.transfer.as_ref(),
+                    devices: &self.devices,
+                    outgoing: self.outgoing.iter().map(|path| files::file_name(path)).collect(),
                     version: update::current_version(),
                     update: self.update.as_ref().map(|release| release.version.as_str()),
                     updating: self.updating,
@@ -798,6 +866,10 @@ impl App {
 
     /// 关闭窗口，并记住它的大小。
     fn close_settings(&mut self) {
+        if !self.outgoing.is_empty() {
+            log(format!("关闭了窗口，{} 个文件未发送", self.outgoing.len()));
+            self.outgoing.clear();
+        }
         let Some(settings) = self.settings.take() else { return };
         if let Err(error) = WindowState::of(&settings.window).save() {
             log(format!("无法保存窗口大小：{error:#}"));
@@ -881,6 +953,9 @@ impl App {
                 std::fs::remove_file(config_path()?).context("无法删除配置")?;
                 self.config = None;
                 self.last = None;
+                self.devices.clear();
+                self.queued.clear();
+                self.outgoing.clear();
                 self.restart_sync();
             }
             Command::Set { name, value } => match name.as_str() {
@@ -915,6 +990,17 @@ impl App {
                     bail!("设备名称不能为空");
                 }
                 self.change(|config| config.device = name)?;
+            }
+            Command::SendTo { to } => {
+                let config = self.paired()?.clone();
+                for path in std::mem::take(&mut self.outgoing) {
+                    self.upload(&config, path, to.clone());
+                }
+                self.refresh();
+            }
+            Command::CancelSend => {
+                self.outgoing.clear();
+                self.refresh();
             }
             Command::Retry => self.restart_sync(),
             Command::Update => self.start_update()?,

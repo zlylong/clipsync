@@ -63,6 +63,9 @@ link=$(CLIPSYNC_CONFIG_DIR="$tmp/a" "$bin" init http://127.0.0.1:8787 | grep '^c
 CLIPSYNC_CONFIG_DIR="$tmp/b" "$bin" pair "$link"
 CLIPSYNC_CONFIG_DIR="$tmp/c" "$bin" pair "$link"
 for name in a b c; do CLIPSYNC_CONFIG_DIR="$tmp/$name" "$bin" folder "$tmp/$name/files" > /dev/null; done
+# 设备名称默认是主机名，几台模拟设备会重名。
+name_device() { sed -i -E "s/(\"device\": *)\"[^\"]*\"/\1\"设备$1\"/" "$tmp/$1/config.json"; }
+for name in a b c; do name_device "$name"; done
 start_client a :91
 start_client b :92
 
@@ -130,9 +133,37 @@ echo "ok: a file over the limit is rejected"
 
 CLIPSYNC_CONFIG_DIR="$tmp/d" "$bin" pair "$link"
 CLIPSYNC_CONFIG_DIR="$tmp/d" "$bin" folder "$tmp/d/files" > /dev/null
+name_device d
 start_display :94
 start_client d :94
 wait_for "late joiner receives earlier files" cmp "$tmp/报告 v1.bin" "$tmp/d/files/报告 v1.bin"
+
+# ---- 指定接收的设备 ----
+devices=$(CLIPSYNC_CONFIG_DIR="$tmp/a" "$bin" devices)
+echo "$devices"
+for name in b c d; do
+  grep -q "^设备$name  Linux  在线  " <<< "$devices" || { echo "FAILED: a does not list $name as online" >&2; exit 1; }
+done
+if grep -q "^设备a " <<< "$devices"; then echo "FAILED: a lists itself" >&2; exit 1; fi
+echo "ok: a lists the other devices"
+head -c 300000 /dev/urandom > "$tmp/only-for-b.bin"
+send_from a --to 设备b "$tmp/only-for-b.bin"
+head -c 1000 /dev/urandom > "$tmp/for-c-and-d.bin"
+send_from a --to 设备c --to 设备D "$tmp/for-c-and-d.bin"
+wait_for "file for b: a -> b" cmp "$tmp/only-for-b.bin" "$tmp/b/files/only-for-b.bin"
+for name in c d; do wait_for "file for c and d: a -> $name" cmp "$tmp/for-c-and-d.bin" "$tmp/$name/files/for-c-and-d.bin"; done
+sleep 3
+for name in c d; do
+  [ ! -e "$tmp/$name/files/only-for-b.bin" ] || { echo "FAILED: $name received the file for b" >&2; exit 1; }
+done
+[ ! -e "$tmp/b/files/for-c-and-d.bin" ] || { echo "FAILED: b received the file for c and d" >&2; exit 1; }
+echo "ok: other devices do not receive it"
+if send_from a --to 设备z "$tmp/only-for-b.bin" 2> "$tmp/unknown.txt"; then
+  echo "FAILED: an unknown device was accepted" >&2; exit 1
+fi
+grep -q "没有名为“设备z”的设备" "$tmp/unknown.txt" && echo "ok: an unknown device is rejected"
+kill "${pids[-1]}"
+wait_for "d is listed as offline" bash -c "CLIPSYNC_CONFIG_DIR='$tmp/a' '$bin' devices | grep -q '^设备d  Linux  刚刚在线  '"
 
 # ---- 离线与断网 ----
 # e 经由一个可以断开的本地代理连接中转，f 直接连接。以下各项互不影响，全部执行完再报告。

@@ -103,6 +103,12 @@
   dialog h1 { font-size: 16px; margin-bottom: 6px; }
   #qr { display: block; width: min(232px, 100%); aspect-ratio: 1; margin: 16px auto; background: #fff; border-radius: 6px; }
   .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+  .device-name { overflow-wrap: anywhere; }
+  .device-state::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: var(--off); }
+  .device-state.online::before { background: #2ea043; }
+  #targets { display: grid; gap: 8px; margin-top: 14px; max-height: 50vh; overflow-y: auto; }
+  #targets button { display: flex; justify-content: space-between; gap: 12px; text-align: left; white-space: normal; padding: 8px 12px; }
+  #send-files { overflow-wrap: anywhere; }
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
 </head>
@@ -159,6 +165,7 @@
       <section>
         <h2>其他设备</h2>
         <div class="card">
+          <div id="devices"></div>
           <div class="row"><span>用手机扫码，或把链接发给另一台电脑</span><button id="share">添加设备</button></div>
           <div class="row"><span>不再与现有设备同步</span><button id="unpair" class="danger">解除配对</button></div>
         </div>
@@ -201,6 +208,14 @@
     <div class="actions"><button id="copy">复制链接</button><button class="primary" data-close autofocus>完成</button></div>
   </dialog>
 
+  <dialog id="send-dialog" aria-labelledby="send-title">
+    <h1 id="send-title">发送到哪台设备？</h1>
+    <p id="send-files" class="muted small"></p>
+    <div id="targets"></div>
+    <p id="send-offline" class="muted small" hidden>离线的设备要在文件过期前（默认 1 小时）上线才能收到。</p>
+    <div class="actions"><button id="send-cancel">取消</button></div>
+  </dialog>
+
   <dialog id="unpair-dialog" aria-labelledby="unpair-title">
     <h1 id="unpair-title">解除配对？</h1>
     <p class="muted">本机保存的密钥会被删除。如果没有其他已配对的设备，这个密钥将无法找回。</p>
@@ -229,6 +244,64 @@
     if (minutes < 1) return "刚刚";
     if (minutes < 60) return `${minutes} 分钟前`;
     return minutes < 1440 ? `${Math.floor(minutes / 60)} 小时前` : `${Math.floor(minutes / 1440)} 天前`;
+  }
+
+  const SYSTEMS = { windows: "Windows", linux: "Linux", android: "Android" };
+  const deviceState = (device) => device.online ? "在线" : `${ago(device.seen)}在线`;
+
+  /** 生成一行设备信息；内容用 textContent 填入，不会被当作网页代码。 */
+  function deviceLine(device, tag) {
+    const line = document.createElement(tag);
+    const name = document.createElement("span");
+    name.className = "device-name";
+    name.textContent = device.name;
+    const detail = document.createElement("span");
+    detail.className = "device-state muted small" + (device.online ? " online" : "");
+    detail.textContent = [SYSTEMS[device.os], deviceState(device)].filter(Boolean).join(" · ");
+    line.append(name, detail);
+    return line;
+  }
+
+  /* 列表只在内容变化时重建，否则进度刷新时正在点击的按钮会被换掉。 */
+  let shownDevices = "";
+  function renderDevices() {
+    const key = JSON.stringify([state.devices, Math.floor(Date.now() / 60000)]);
+    if (key === shownDevices) return;
+    shownDevices = key;
+    $("devices").replaceChildren(...state.devices.map((device) => {
+      const row = deviceLine(device, "div");
+      row.className = "row";
+      row.firstChild.style.flex = "1 1 140px";
+      return row;
+    }));
+  }
+
+  let shownTargets = "";
+  function renderSend() {
+    const dialog = $("send-dialog");
+    const files = state.outgoing;
+    if (files.length === 0) {
+      shownTargets = "";
+      if (dialog.open) dialog.close();
+      return;
+    }
+    const key = JSON.stringify([files, state.devices]);
+    if (key !== shownTargets) {
+      shownTargets = key;
+      $("send-files").textContent = files.length === 1 ? files[0] : `${files[0]} 等 ${files.length} 个文件`;
+      const buttons = state.devices.map((device) => {
+        const button = deviceLine(device, "button");
+        button.addEventListener("click", () => send({ cmd: "sendTo", to: [device.id] }));
+        return button;
+      });
+      const all = document.createElement("button");
+      all.className = "primary";
+      all.textContent = "所有设备";
+      all.addEventListener("click", () => send({ cmd: "sendTo", to: [] }));
+      $("targets").replaceChildren(...buttons, all);
+      $("send-offline").hidden = state.devices.every((device) => device.online);
+    }
+    if (!dialog.open) dialog.showModal();
   }
 
   function renderLast() {
@@ -266,6 +339,8 @@
       ? (next.updating ? "正在检查…" : "检查更新")
       : (next.updating ? `正在更新到 ${next.update}…` : `更新到 ${next.update}`);
     renderLast();
+    renderDevices();
+    renderSend();
     if (first) send({ cmd: "shown" });
   }
 
@@ -321,7 +396,13 @@
   });
   // 关闭后清除二维码，不让密钥留在页面里。
   $("share-dialog").addEventListener("close", () => $("qr").firstElementChild.removeAttribute("d"));
-  setInterval(renderLast, 30000);
+  $("send-cancel").addEventListener("click", () => send({ cmd: "cancelSend" }));
+  // 按 Esc 也算取消；对话框由程序在没有待发文件时关闭。
+  $("send-dialog").addEventListener("cancel", (event) => {
+    event.preventDefault();
+    send({ cmd: "cancelSend" });
+  });
+  setInterval(() => { if (state) { renderLast(); renderDevices(); } }, 30000);
   send({ cmd: "ready" });
 </script>
 </body>

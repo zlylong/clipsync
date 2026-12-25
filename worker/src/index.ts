@@ -30,6 +30,19 @@ interface FileInfo {
 
 type FileRow = { id: string; t: string; n: string; c: string };
 
+/** 设备的名称等信息也是密文；中转只知道设备的随机标识和最后在线的时间。 */
+interface Hello {
+  t: "hello";
+  dev: string;
+  n: string;
+  c: string;
+}
+
+type DeviceRow = { dev: string; n: string; c: string; seen: number };
+
+/** 连接上附带的信息，休眠后仍然保留。 */
+type Attachment = { dev?: string };
+
 const MAX_FRAME = 1_000_000;
 const MAX_DEVICES = 32;
 const DEFAULT_TTL_SECONDS = 3600;
@@ -39,6 +52,12 @@ const MAX_CHUNK = 1024 * 1024 + 28;
 /** 单个文件最多 100 MB，即 Cloudflare 免费和 Pro 套餐的请求体上限。 */
 const MAX_CHUNKS = Math.ceil(100_000_000 / (1024 * 1024));
 const MAX_INFO = 16_384;
+/** 设备信息的密文上限。 */
+const MAX_DEVICE_INFO = 2048;
+/** 每个房间记住的设备数；超出时忘掉最久没有上线的。 */
+const MAX_KNOWN_DEVICES = 64;
+/** 这么久没有上线的设备不再列出。 */
+const DEVICE_TTL_MS = 30 * 24 * 3600 * 1000;
 /** 每个房间暂存的文件总量。免费套餐中一个 Durable Object 最多存 1 GB。 */
 const ROOM_QUOTA = 500_000_000;
 
@@ -85,6 +104,7 @@ export class Room extends DurableObject<Env> {
         ready INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0, expires INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS chunks (file TEXT, idx INTEGER, data BLOB, PRIMARY KEY (file, idx));
+      CREATE TABLE IF NOT EXISTS devices (dev TEXT PRIMARY KEY, n TEXT, c TEXT, seen INTEGER NOT NULL);
     `);
   }
 
@@ -104,6 +124,8 @@ export class Room extends DurableObject<Env> {
     const server = pair[1];
     this.ctx.acceptWebSocket(server);
     const now = Date.now();
+    // 新客户端收到这一帧后才发送自己的信息，旧中转不会发它，旧客户端会忽略它。
+    server.send(JSON.stringify({ t: "devices", list: this.knownDevices(now) }));
     if (latest && latest.expires > now) {
       server.send(JSON.stringify({ ...latest.clip, replay: true }));
     }
@@ -118,6 +140,10 @@ export class Room extends DurableObject<Env> {
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     if (typeof message !== "string") return ws.close(1003, "text frames only");
     if (message.length > MAX_FRAME) return ws.close(1009, "message too big");
+    if (parseObject(message)?.t === "hello") {
+      const hello = parseHello(message);
+      return hello ? this.hello(ws, hello) : ws.close(1008, "invalid message");
+    }
     const clip = parseClip(message);
     if (!clip) return ws.close(1008, "invalid message");
 
@@ -150,6 +176,71 @@ export class Room extends DurableObject<Env> {
     } catch {
       // 1005/1006 等保留状态码不能回传，忽略即可。
     }
+    this.left(ws);
+  }
+
+  async webSocketError(ws: WebSocket): Promise<void> {
+    this.left(ws);
+  }
+
+  // ---- 设备 ----
+
+  /** 一台设备上线，或者改了名称。 */
+  private async hello(ws: WebSocket, hello: Hello): Promise<void> {
+    const now = Date.now();
+    const previous = (ws.deserializeAttachment() as Attachment | null)?.dev;
+    ws.serializeAttachment({ dev: hello.dev } satisfies Attachment);
+    const sql = this.ctx.storage.sql;
+    sql.exec(
+      `INSERT INTO devices (dev, n, c, seen) VALUES (?1, ?2, ?3, ?4)
+       ON CONFLICT (dev) DO UPDATE SET n = ?2, c = ?3, seen = ?4`,
+      hello.dev,
+      hello.n,
+      hello.c,
+      now,
+    );
+    sql.exec(
+      "DELETE FROM devices WHERE dev NOT IN (SELECT dev FROM devices ORDER BY seen DESC LIMIT ?)",
+      MAX_KNOWN_DEVICES,
+    );
+    await this.cleanUpAt(now + DEVICE_TTL_MS);
+    this.broadcast({ t: "device", dev: hello.dev, n: hello.n, c: hello.c, online: true, seen: now }, ws);
+    if (previous && previous !== hello.dev) this.wentOffline(previous, ws);
+  }
+
+  /** 连接断开；同一台设备没有其他连接时，告诉其他设备它已离线。 */
+  private left(ws: WebSocket): void {
+    const dev = (ws.deserializeAttachment() as Attachment | null)?.dev;
+    if (dev) this.wentOffline(dev, ws);
+  }
+
+  private wentOffline(dev: string, closing: WebSocket): void {
+    if (this.onlineDevices(closing).has(dev)) return;
+    const sql = this.ctx.storage.sql;
+    const now = Date.now();
+    const [row] = sql
+      .exec<DeviceRow>("UPDATE devices SET seen = ? WHERE dev = ? RETURNING dev, n, c, seen", now, dev)
+      .toArray();
+    if (row) this.broadcast({ t: "device", ...row, online: false }, closing);
+  }
+
+  /** 有连接的设备。`except` 是正在关闭、不再计入的连接。 */
+  private onlineDevices(except?: WebSocket): Set<string> {
+    const online = new Set<string>();
+    for (const peer of this.ctx.getWebSockets()) {
+      if (peer === except) continue;
+      const dev = (peer.deserializeAttachment() as Attachment | null)?.dev;
+      if (dev) online.add(dev);
+    }
+    return online;
+  }
+
+  private knownDevices(now: number): object[] {
+    const online = this.onlineDevices();
+    return this.ctx.storage.sql
+      .exec<DeviceRow>("SELECT dev, n, c, seen FROM devices WHERE seen > ? ORDER BY seen DESC", now - DEVICE_TTL_MS)
+      .toArray()
+      .map((row) => ({ ...row, online: online.has(row.dev) }));
   }
 
   // ---- 文件 ----
@@ -294,9 +385,14 @@ export class Room extends DurableObject<Env> {
       await this.ctx.storage.delete("latest");
       latest = undefined;
     }
+    // 一直在线的设备不算过期。
+    for (const dev of this.onlineDevices()) sql.exec("UPDATE devices SET seen = ? WHERE dev = ?", now, dev);
+    sql.exec("DELETE FROM devices WHERE seen <= ?", now - DEVICE_TTL_MS);
 
     const { next } = sql.exec<{ next: number | null }>("SELECT MIN(expires) AS next FROM files").one();
-    const times = [next, latest?.expires].filter((time) => typeof time === "number");
+    const { oldest } = sql.exec<{ oldest: number | null }>("SELECT MIN(seen) AS oldest FROM devices").one();
+    const forget = oldest === null ? null : oldest + DEVICE_TTL_MS;
+    const times = [next, latest?.expires, forget].filter((time) => typeof time === "number");
     if (times.length > 0) {
       await this.ctx.storage.setAlarm(Math.min(...times));
     } else {
@@ -336,6 +432,17 @@ export function parseClip(message: string): Clip | null {
   if (typeof id !== "string" || !/^[0-9a-f]{32}$/.test(id)) return null;
   if (!isNonce(n) || !isCiphertext(c)) return null;
   return { t, id, n, c };
+}
+
+const isDevice = (dev: unknown): dev is string => typeof dev === "string" && /^[A-Za-z0-9_-]{16,64}$/.test(dev);
+
+export function parseHello(message: string): Hello | null {
+  const value = parseObject(message);
+  if (!value) return null;
+  const { t, dev, n, c } = value;
+  if (t !== "hello" || !isDevice(dev) || !isNonce(n) || !isCiphertext(c)) return null;
+  if (c.length > MAX_DEVICE_INFO) return null;
+  return { t, dev, n, c };
 }
 
 export function parseFileInfo(message: string): FileInfo | null {

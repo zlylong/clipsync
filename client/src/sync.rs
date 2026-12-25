@@ -17,7 +17,10 @@ use crate::clipboard::{Image, Read, SystemClipboard};
 use crate::config::Config;
 use crate::files::{self, ImageStatus, Incoming, Outcome};
 use crate::log::log;
-use crate::protocol::{decode_key, is_id, now_ms, Clip, Frame, Keys, Meta};
+use crate::protocol::{
+    decode_key, is_id, now_ms, sort_devices, Clip, Device, DeviceFrame, DeviceInfo, DeviceList, Frame, Keys, Meta,
+    OS,
+};
 
 /// 检查剪贴板的间隔。Windows 上只需比较一个序号，可以更频繁。
 const TICK: Duration = Duration::from_millis(if cfg!(windows) { 200 } else { 400 });
@@ -47,6 +50,8 @@ pub enum Event {
     /// 本机复制的内容无法发送，例如文本太大。
     NotSent { reason: String },
     File(files::Event),
+    /// 其他设备的列表有了变化。中转不支持设备列表时不会发出。
+    Devices(Vec<Device>),
 }
 
 struct Pending {
@@ -112,6 +117,10 @@ struct Engine<'a> {
     pending: Option<Pending>,
     /// 收到时剪贴板正被其他程序占用，等它空出来再写入。
     unwritten: Option<Received>,
+    /// 其他设备，不含本机。
+    devices: Vec<Device>,
+    /// 处理消息后要发给中转的内容。
+    reply: Option<String>,
 }
 
 /// 持续运行，直到 `stop` 变为真；只在无法恢复时返回错误。
@@ -143,6 +152,11 @@ impl Engine<'_> {
                 Ok(mut socket) => {
                     let started = Instant::now();
                     let end = self.session(&mut socket);
+                    // 断开后不再知道其他设备是否在线。
+                    if self.devices.iter().any(|device| device.online) {
+                        self.devices.iter_mut().for_each(|device| device.online = false);
+                        self.publish_devices();
+                    }
                     let was_ready = self.image_status.online.swap(false, Ordering::Relaxed);
                     // 内容一直得不到确认时，重连的间隔仍要逐渐加长。
                     if started.elapsed() > DEAD_AFTER || (was_ready && self.pending.is_none()) {
@@ -256,6 +270,8 @@ impl<'a> Engine<'a> {
             seen: VecDeque::new(),
             pending: None,
             unwritten: None,
+            devices: Vec::new(),
+            reply: None,
         })
     }
 
@@ -308,6 +324,11 @@ impl<'a> Engine<'a> {
                         self.image_status.online.store(true, Ordering::Relaxed);
                     } else {
                         self.handle(&text);
+                        if let Some(reply) = self.reply.take() {
+                            if let Err(error) = socket.send(Message::Text(reply)) {
+                                return End::Disconnected(error.to_string());
+                            }
+                        }
                     }
                 }
                 Ok(Message::Close(frame)) => {
@@ -535,15 +556,53 @@ impl<'a> Engine<'a> {
                 }
                 Err(error) => log(format!("忽略一个文件：{error:#}")),
             },
+            "devices" => match serde_json::from_str::<DeviceList>(text) {
+                Ok(list) => {
+                    self.devices = list.list.iter().filter_map(|frame| self.open_device(frame)).collect();
+                    self.publish_devices();
+                    // 中转支持设备列表，告诉其他设备本机已上线。
+                    let info = DeviceInfo { name: self.device.clone(), os: OS.into() };
+                    match self.keys.hello(&self.id, &info) {
+                        Ok(frame) => self.reply = Some(frame),
+                        Err(error) => log(format!("无法发送本机信息：{error:#}")),
+                    }
+                }
+                Err(_) => log("忽略无法识别的消息"),
+            },
+            "device" => match serde_json::from_str::<DeviceFrame>(text) {
+                Ok(frame) => {
+                    if let Some(device) = self.open_device(&frame) {
+                        self.devices.retain(|known| known.id != device.id);
+                        self.devices.push(device);
+                        self.publish_devices();
+                    }
+                }
+                Err(_) => log("忽略无法识别的消息"),
+            },
             _ => {}
         }
+    }
+
+    /// 本机的信息和解不开的信息都不列出。
+    fn open_device(&self, frame: &DeviceFrame) -> Option<Device> {
+        if frame.dev == self.id {
+            return None;
+        }
+        self.keys.open_device(frame).map_err(|error| log(format!("忽略一台设备：{error:#}"))).ok()
+    }
+
+    fn publish_devices(&mut self) {
+        sort_devices(&mut self.devices);
+        (self.notify)(Event::Devices(self.devices.clone()));
     }
 
     fn queue_download(&mut self, frame: Frame, meta: Meta) {
         let image = frame.t == "image";
         // 补收的图片若早于本机最后一次复制，就不覆盖。
         let outdated = image && (!self.images || (frame.replay && meta.ts <= self.last_change));
-        if meta.from != self.id && !outdated {
+        // 指定了接收设备的文件，只由它们下载。
+        let addressed = meta.to.is_empty() || meta.to.contains(&self.id);
+        if meta.from != self.id && !outdated && addressed {
             let clipboard = self.last_change;
             let _ = self.downloads.send(Incoming { id: frame.id, image, meta, clipboard });
         }
@@ -571,6 +630,41 @@ impl<'a> Engine<'a> {
         }
         self.seen.push_back(id);
     }
+}
+
+/// 向中转查询其他设备，供命令行使用。不发送本机信息，所以本机不会因此显示为在线。
+pub fn devices(config: &Config) -> Result<Vec<Device>> {
+    // 若已安装过则返回 Err，可以忽略。
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let keys = Keys::derive(&decode_key(&config.key)?);
+    let mut socket = connect(&config.server, &keys.auth)?;
+    set_read_timeout(&socket, NETWORK_TIMEOUT)?;
+    // 设备列表在补发的内容之前到达，补发的内容又在第一个 pong 之前。
+    socket.send(Message::Text("ping".to_string()))?;
+    let mut list = None;
+    loop {
+        match socket.read().context("没有收到中转的应答")? {
+            Message::Text(text) if text == "pong" => break,
+            Message::Text(text) => {
+                if let Ok(found) = serde_json::from_str::<DeviceList>(&text) {
+                    if found.t == "devices" && list.is_none() {
+                        list = Some(found.list);
+                    }
+                }
+            }
+            Message::Close(frame) => bail!("中转关闭了连接：{}", frame.map_or(String::new(), |f| f.to_string())),
+            _ => {}
+        }
+    }
+    let _ = socket.close(None);
+    let list = list.context("中转不支持设备列表，请先重新部署 Worker")?;
+    let mut devices: Vec<Device> = list
+        .iter()
+        .filter(|frame| frame.dev != config.id)
+        .filter_map(|frame| keys.open_device(frame).ok())
+        .collect();
+    sort_devices(&mut devices);
+    Ok(devices)
 }
 
 fn is_occupied(error: &anyhow::Error) -> bool {
