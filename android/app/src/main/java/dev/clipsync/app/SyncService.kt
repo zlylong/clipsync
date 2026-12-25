@@ -53,6 +53,13 @@ object SyncState {
             listener?.invoke()
         }
 
+    /** 其他设备，不含本机。中转不支持设备列表时为空。 */
+    var devices: List<Device> = emptyList()
+        set(value) {
+            field = value
+            listener?.invoke()
+        }
+
     /** 主界面是否拥有焦点；变为真时通知同步服务。 */
     var foreground = false
         set(value) {
@@ -195,6 +202,7 @@ class SyncService : Service() {
         http.dispatcher.executorService.shutdown()
         transfers.shutdownNow()
         files?.cancel()
+        SyncState.devices = emptyList()
         SyncState.status = R.string.status_off
         super.onDestroy()
     }
@@ -221,6 +229,8 @@ class SyncService : Service() {
         sentId = null
         main.removeCallbacks(ackTimeout)
         old?.cancel()
+        // 断开后不再知道其他设备是否在线。
+        if (SyncState.devices.any { it.online }) SyncState.devices = SyncState.devices.map { it.copy(online = false) }
     }
 
     private fun onDisconnected(reason: String) {
@@ -272,7 +282,7 @@ class SyncService : Service() {
         if (!manual && text == lastText) return
 
         val now = System.currentTimeMillis()
-        val plain = JSONObject().put("ts", now).put("dev", Build.MODEL).put("text", text).toString()
+        val plain = JSONObject().put("ts", now).put("dev", deviceName(this)).put("text", text).toString()
         val id = Keys.random(16).joinToString("") { "%02x".format(it) }
         val nonce = Keys.random(12)
         val frame = JSONObject()
@@ -322,7 +332,7 @@ class SyncService : Service() {
 
     private fun upload(item: Outgoing.Data) {
         val files = files ?: return
-        val meta = FileMeta(System.currentTimeMillis(), Build.MODEL, prefs.deviceId, item.name, item.size)
+        val meta = FileMeta(System.currentTimeMillis(), deviceName(this), prefs.deviceId, item.name, item.size, item.to)
         // 之后补收到的旧内容不应覆盖刚发出的图片。
         if (item.image) {
             prefs.lastTs = meta.ts
@@ -379,8 +389,10 @@ class SyncService : Service() {
     private fun handle(text: String) {
         try {
             val frame = JSONObject(text)
+            val type = frame.getString("t")
+            if (type == "devices" || type == "device") return handleDevices(type, frame)
             val id = frame.getString("id")
-            when (frame.getString("t")) {
+            when (type) {
                 "ack" -> if (pending?.id == id) {
                     announce(R.string.toast_sent)
                     clearPending()
@@ -414,8 +426,39 @@ class SyncService : Service() {
         }
     }
 
+    /** 中转连接后先发来设备列表，之后逐个告知变化。 */
+    private fun handleDevices(type: String, frame: JSONObject) {
+        val keys = keys ?: return
+        if (type == "devices") {
+            val list = frame.getJSONArray("list")
+            SyncState.devices = Devices.sorted((0 until list.length()).mapNotNull { openDevice(keys, list.getJSONObject(it)) })
+            // 中转支持设备列表，告诉其他设备本机已上线。
+            socket?.send(Devices.hello(keys, prefs.deviceId, deviceName(this)))
+        } else {
+            val device = openDevice(keys, frame) ?: return
+            SyncState.devices = Devices.sorted(SyncState.devices.filter { it.id != device.id } + device)
+        }
+    }
+
+    /** 本机的信息和解不开的信息都不列出。 */
+    private fun openDevice(keys: Keys, frame: JSONObject): Device? {
+        if (frame.optString("dev") == prefs.deviceId) return null
+        return try {
+            Devices.open(keys, frame)
+        } catch (error: GeneralSecurityException) {
+            Log.w(TAG, "ignored a device")
+            null
+        } catch (error: JSONException) {
+            null
+        } catch (error: IllegalArgumentException) {
+            null
+        }
+    }
+
     private fun receive(id: String, image: Boolean, meta: FileMeta, replay: Boolean) {
         val files = files ?: return
+        // 指定了接收设备的文件，只由它们下载。
+        if (!meta.isFor(prefs.deviceId)) return
         if (meta.from == prefs.deviceId || id in downloading || prefs.hasReceived(id)) return
         if (image && replay && meta.ts <= prefs.lastTs) return
         downloading += id
@@ -552,7 +595,13 @@ class SyncService : Service() {
 
     private sealed interface Outgoing {
         class Text(val text: String, val manual: Boolean) : Outgoing
-        class Data(val image: Boolean, val name: String, val size: Long, val data: InputStream) : Outgoing
+        class Data(
+            val image: Boolean,
+            val name: String,
+            val size: Long,
+            val data: InputStream,
+            val to: List<String> = emptyList(),
+        ) : Outgoing
     }
 
     companion object {
@@ -589,9 +638,9 @@ class SyncService : Service() {
         fun submit(context: Context, text: String, manual: Boolean): Int? =
             submit(context, Outgoing.Text(text, manual))
 
-        /** 成功时由服务负责关闭 [data]。 */
-        fun submitFile(context: Context, name: String, size: Long, data: InputStream): Int? =
-            submit(context, Outgoing.Data(false, name, size, data))
+        /** 成功时由服务负责关闭 [data]。[to] 是接收设备的标识，为空表示所有设备。 */
+        fun submitFile(context: Context, name: String, size: Long, data: InputStream, to: List<String>): Int? =
+            submit(context, Outgoing.Data(false, name, size, data, to))
 
         fun submitImage(context: Context, image: ByteArray): Int? {
             val name = context.getString(R.string.image)

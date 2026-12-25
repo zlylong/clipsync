@@ -7,6 +7,7 @@ import javax.crypto.Cipher
 import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import org.json.JSONObject
 
 /** 与 Worker 的 MAX_FRAME 一致。 */
 const val MAX_FRAME = 1_000_000
@@ -69,6 +70,43 @@ class Keys(key: ByteArray) {
         private fun expand(prk: ByteArray, info: String): ByteArray =
             hmac(prk, info.toByteArray() + 1.toByte())
     }
+}
+
+/** 一台其他设备。[seen] 是最后在线的时间；在线时是这次上线的时间。 */
+data class Device(val id: String, val name: String, val os: String, val online: Boolean, val seen: Long)
+
+/** 设备信息的加密格式，与 Rust 端的 Keys::hello 和 Keys::open_device 对应。 */
+object Devices {
+    /** 设备名称最多显示这么多个字符。 */
+    const val MAX_NAME = 40
+
+    /** 把设备标识纳入校验，中转无法把一台设备的名称换给另一台。 */
+    fun label(dev: String) = "$dev/device"
+
+    /** 本机的信息，连接中转后发送。名称加密，中转只看到随机标识。 */
+    fun hello(keys: Keys, dev: String, name: String): String {
+        val nonce = Keys.random(12)
+        val plain = JSONObject().put("name", name).put("os", "android").toString()
+        return JSONObject()
+            .put("t", "hello")
+            .put("dev", dev)
+            .put("n", Keys.encode(nonce))
+            .put("c", Keys.encode(keys.encrypt(label(dev), nonce, plain.toByteArray())))
+            .toString()
+    }
+
+    /** 解不开时抛出 GeneralSecurityException，格式不对时抛出 JSONException 或 IllegalArgumentException。 */
+    fun open(keys: Keys, frame: JSONObject): Device {
+        val dev = frame.getString("dev")
+        val plain = keys.decrypt(label(dev), Keys.decode(frame.getString("n")), Keys.decode(frame.getString("c")))
+        val info = JSONObject(String(plain))
+        val name = info.getString("name").trim().let { it.take(it.offsetByCodePoints(0, minOf(MAX_NAME, it.codePointCount(0, it.length)))) }
+        return Device(dev, name, info.optString("os"), frame.optBoolean("online"), frame.optLong("seen"))
+    }
+
+    /** 在线的在前，再按名称排列。 */
+    fun sorted(devices: Collection<Device>): List<Device> =
+        devices.sortedWith(compareByDescending<Device> { it.online }.thenBy { it.name })
 }
 
 private val ID = Regex("[0-9a-f]{32}")

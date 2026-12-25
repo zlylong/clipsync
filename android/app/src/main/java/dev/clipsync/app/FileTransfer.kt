@@ -10,6 +10,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 
 /** 单个文件的上限，取 Cloudflare 免费和 Pro 套餐的请求体上限。 */
@@ -20,14 +21,28 @@ const val CHUNK = 1024 * 1024
 
 fun chunkCount(size: Long): Int = ((size + CHUNK - 1) / CHUNK).toInt()
 
-/** 随文件或图片一起加密的信息。 */
-data class FileMeta(val ts: Long, val device: String, val from: String, val name: String, val size: Long) {
+/** 随文件或图片一起加密的信息。[to] 是接收设备的标识，为空表示所有设备。 */
+data class FileMeta(
+    val ts: Long,
+    val device: String,
+    val from: String,
+    val name: String,
+    val size: Long,
+    val to: List<String> = emptyList(),
+) {
     fun toJson(): String =
-        JSONObject().put("ts", ts).put("dev", device).put("from", from).put("name", name).put("size", size).toString()
+        JSONObject().put("ts", ts).put("dev", device).put("from", from).put("name", name).put("size", size).apply {
+            // 发给所有设备时不写这一项，与旧版本相同。
+            if (to.isNotEmpty()) put("to", JSONArray(to))
+        }.toString()
+
+    /** 指定了接收设备时，只有它们接收。 */
+    fun isFor(device: String) = to.isEmpty() || device in to
 
     companion object {
         fun parse(text: String): FileMeta = JSONObject(text).run {
-            FileMeta(getLong("ts"), getString("dev"), getString("from"), getString("name"), getLong("size"))
+            val to = optJSONArray("to")?.let { array -> (0 until array.length()).map { array.getString(it) } }
+            FileMeta(getLong("ts"), getString("dev"), getString("from"), getString("name"), getLong("size"), to.orEmpty())
         }
     }
 }

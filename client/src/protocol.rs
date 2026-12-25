@@ -383,6 +383,21 @@ mod tests {
         assert_eq!([0, 1, chunk, chunk + 1, MAX_FILE].map(chunk_count), [0, 1, 1, 2, 96]);
     }
 
+    /// 与 ProtocolTest.kt 中的 opensDeviceVector 相同。
+    const DEVICE_SEALED: &str = "TODO";
+
+    #[test]
+    fn opens_device_vector() {
+        let keys = keys();
+        let nonce: [u8; 12] = URL_SAFE_NO_PAD.decode(NONCE).unwrap().try_into().unwrap();
+        let plain = r#"{"name":"测试","os":"android"}"#;
+        let sealed = keys.encrypt(&device_label(ID), &nonce, plain.as_bytes()).unwrap();
+        assert_eq!(URL_SAFE_NO_PAD.encode(sealed), DEVICE_SEALED);
+        let frame = DeviceFrame { dev: ID.into(), n: NONCE.into(), c: DEVICE_SEALED.into(), online: false, seen: 7 };
+        let expected = Device { id: ID.into(), name: "测试".into(), os: "android".into(), online: false, seen: 7 };
+        assert_eq!(keys.open_device(&frame).unwrap(), expected);
+    }
+
     fn device(id: &str, name: &str, online: bool) -> Device {
         Device { id: id.into(), name: name.into(), os: OS.into(), online, seen: 1 }
     }

@@ -7,9 +7,14 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.json.JSONObject
 
 /** 向量与 client/src/protocol.rs 中的测试完全相同。 */
 class ProtocolTest {
+    private companion object {
+        const val DEVICE_SEALED = "TODO"
+    }
+
     private val key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
     private val id = "00112233445566778899aabbccddeeff"
     private val nonce = Keys.decode("ZGVmZ2hpamtsbW5v")
@@ -45,6 +50,40 @@ class ProtocolTest {
         }
         assertThrows(GeneralSecurityException::class.java) { keys.openBytes(id, chunk.copyOf(5)) }
         assertEquals("往返", String(keys.openBytes("a", keys.sealBytes("a", "往返".toByteArray()))))
+    }
+
+    /** 与 protocol.rs 中的 opens_device_vector 相同。 */
+    @Test
+    fun opensDeviceVector() {
+        val plainInfo = """{"name":"测试","os":"android"}"""
+        assertEquals(DEVICE_SEALED, Keys.encode(keys.encrypt(Devices.label(id), nonce, plainInfo.toByteArray())))
+        val frame = JSONObject().put("dev", id).put("n", Keys.encode(nonce)).put("c", DEVICE_SEALED)
+            .put("online", true).put("seen", 7)
+        assertEquals(Device(id, "测试", "android", true, 7), Devices.open(keys, frame))
+        // 中转把这份信息说成另一台设备的，无法通过校验。
+        assertThrows(GeneralSecurityException::class.java) {
+            Devices.open(keys, JSONObject(frame.toString()).put("dev", "f".repeat(32)))
+        }
+        val hello = JSONObject(Devices.hello(keys, "abcdefghijklmnopqrstuv", "  我的手机 "))
+        assertEquals("hello", hello.getString("t"))
+        assertEquals(Device("abcdefghijklmnopqrstuv", "我的手机", "android", false, 0), Devices.open(keys, hello))
+        val long = JSONObject(Devices.hello(keys, id, "长".repeat(50)))
+        assertEquals(Devices.MAX_NAME, Devices.open(keys, long).name.length)
+        val sorted = Devices.sorted(listOf(
+            Device("1", "b", "", false, 0), Device("2", "c", "", true, 0), Device("3", "a", "", true, 0)
+        ))
+        assertEquals(listOf("3", "2", "1"), sorted.map { it.id })
+    }
+
+    @Test
+    fun fileMetaNamesItsRecipients() {
+        val everyone = FileMeta(1, "a", "b", "x", 0)
+        assertFalse(everyone.toJson().contains("\"to\""))
+        assertTrue(everyone.isFor("c"))
+        val some = everyone.copy(to = listOf("c", "d"))
+        assertEquals(some, FileMeta.parse(some.toJson()))
+        assertTrue(some.isFor("d"))
+        assertFalse(some.isFor("e"))
     }
 
     @Test
