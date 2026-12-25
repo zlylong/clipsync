@@ -12,7 +12,7 @@ import org.json.JSONObject
 /** 向量与 client/src/protocol.rs 中的测试完全相同。 */
 class ProtocolTest {
     private companion object {
-        const val DEVICE_SEALED = "TODO"
+        const val DEVICE_SEALED = "-QL0gkNMBx-y5z_tOey3CNPaP-nioNs0Muk-npJIIVYXrt5n8uiiqtD7zqlB-7Po"
     }
 
     private val key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"

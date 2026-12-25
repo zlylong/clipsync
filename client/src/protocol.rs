@@ -384,7 +384,7 @@ mod tests {
     }
 
     /// 与 ProtocolTest.kt 中的 opensDeviceVector 相同。
-    const DEVICE_SEALED: &str = "TODO";
+    const DEVICE_SEALED: &str = "-QL0gkNMBx-y5z_tOey3CNPaP-nioNs0Muk-npJIIVYXrt5n8uiiqtD7zqlB-7Po";
 
     #[test]
     fn opens_device_vector() {
