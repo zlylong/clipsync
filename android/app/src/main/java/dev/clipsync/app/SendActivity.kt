@@ -58,16 +58,15 @@ class SendActivity : Activity() {
         val problem = try {
             if (!isShareable(uri.scheme, uri.authority, packageName)) throw IOException("not shareable: $uri")
             val image = if (intent.type?.startsWith("image/") == true) readImage(uri) else null
-            if (image != null) {
-                SyncService.submitImage(this, image)
-            } else {
-                val info = describe(uri)
-                when {
-                    info.size > MAX_FILE -> R.string.toast_too_big
-                    SyncState.devices.isNotEmpty() -> return chooseDevices(uri, info)
-                    // 不知道有哪些设备（中转不支持，或者还没有其他设备）时，与以前一样发给所有设备。
-                    else -> submitFile(uri, info, emptyList())
+            val info = describe(uri)
+            val devices = knownDevices(this)
+            when {
+                image == null && info.size > MAX_FILE -> R.string.toast_too_big
+                devices.isNotEmpty() -> return chooseDevices(devices, info.name) {
+                    send(uri, image, info, it)
                 }
+                // 不知道有哪些设备（中转不支持，或者还没有其他设备）时，与以前一样发给所有设备。
+                else -> send(uri, image, info, emptyList())
             }
         } catch (error: IOException) {
             Log.w("ClipSync", "cannot read the shared file", error)
@@ -92,16 +91,15 @@ class SendActivity : Activity() {
         return ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
     }
 
-    /** 问用户发给哪台设备，选好后发送。 */
-    private fun chooseDevices(uri: Uri, info: FileInfo) {
-        val devices = SyncState.devices
+    /** 问用户发给哪台设备，选好后用 [send] 发送。 */
+    private fun chooseDevices(devices: List<Device>, name: String, send: (to: List<String>) -> Int?) {
         val labels = devices.map { describeDevice(this, it) } + getString(R.string.all_devices)
         AlertDialog.Builder(this, android.R.style.Theme_Material_Light_Dialog_Alert)
-            .setTitle(getString(R.string.send_to_title, info.name))
+            .setTitle(getString(R.string.send_to_title, name))
             .setItems(labels.toTypedArray()) { _, which ->
                 val to = if (which < devices.size) listOf(devices[which].id) else emptyList()
                 val problem = try {
-                    submitFile(uri, info, to)
+                    send(to)
                 } catch (error: IOException) {
                     Log.w("ClipSync", "cannot read the shared file", error)
                     R.string.toast_unreadable
@@ -115,6 +113,10 @@ class SendActivity : Activity() {
             .setOnCancelListener { finish() }
             .show()
     }
+
+    /** 图片进入接收设备的剪贴板，其他内容作为文件发送。 */
+    private fun send(uri: Uri, image: ByteArray?, info: FileInfo, to: List<String>): Int? =
+        if (image != null) SyncService.submitImage(this, image, to) else submitFile(uri, info, to)
 
     private fun submitFile(uri: Uri, info: FileInfo, to: List<String>): Int? {
         // 读取权限随本界面授予，但已经打开的流在界面关闭后仍可继续读取。

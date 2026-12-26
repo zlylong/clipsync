@@ -100,8 +100,9 @@ class MainActivity : Activity() {
         findViewById<View>(R.id.devices_title).visibility = if (showDevices) View.VISIBLE else View.GONE
         findViewById<TextView>(R.id.devices).apply {
             visibility = if (showDevices) View.VISIBLE else View.GONE
-            text = if (SyncState.devices.isEmpty()) getString(R.string.devices_none)
-            else SyncState.devices.joinToString("\n") { describeDevice(this@MainActivity, it) }
+            val devices = knownDevices(this@MainActivity)
+            text = if (devices.isEmpty()) getString(R.string.devices_none)
+            else devices.joinToString("\n") { describeDevice(this@MainActivity, it) }
         }
         findViewById<TextView>(R.id.auto).setText(
             when {

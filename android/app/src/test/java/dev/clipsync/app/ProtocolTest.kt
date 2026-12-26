@@ -76,6 +76,15 @@ class ProtocolTest {
     }
 
     @Test
+    fun keepsTheDeviceListForLater() {
+        val devices = listOf(Device("1", "电脑", "windows", true, 5), Device("2", "笔记本", "linux", false, 6))
+        // 保存的列表都当作离线，等连上中转再更新。
+        assertEquals(devices.map { it.copy(online = false) }, Devices.fromJson(Devices.toJson(devices)))
+        assertEquals(emptyList<Device>(), Devices.fromJson(null))
+        assertEquals(emptyList<Device>(), Devices.fromJson("not json"))
+    }
+
+    @Test
     fun fileMetaNamesItsRecipients() {
         val everyone = FileMeta(1, "a", "b", "x", 0)
         assertFalse(everyone.toJson().contains("\"to\""))

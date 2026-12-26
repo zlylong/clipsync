@@ -7,6 +7,7 @@ import javax.crypto.Cipher
 import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import org.json.JSONArray
 import org.json.JSONObject
 
 /** 与 Worker 的 MAX_FRAME 一致。 */
@@ -102,6 +103,21 @@ object Devices {
         val info = JSONObject(String(plain))
         val name = info.getString("name").trim().let { it.take(it.offsetByCodePoints(0, minOf(MAX_NAME, it.codePointCount(0, it.length)))) }
         return Device(dev, name, info.optString("os"), frame.optBoolean("online"), frame.optLong("seen"))
+    }
+
+    /** 保存在本机的设备列表，供同步服务尚未连上中转时选择。 */
+    fun toJson(devices: List<Device>): String = JSONArray(
+        devices.map { JSONObject().put("id", it.id).put("name", it.name).put("os", it.os).put("seen", it.seen) }
+    ).toString()
+
+    /** 保存的列表不知道现在谁在线，都当作离线。格式不对时返回空列表。 */
+    fun fromJson(text: String?): List<Device> = try {
+        val array = JSONArray(text ?: return emptyList())
+        (0 until array.length()).map {
+            array.getJSONObject(it).run { Device(getString("id"), getString("name"), optString("os"), false, optLong("seen")) }
+        }
+    } catch (_: org.json.JSONException) {
+        emptyList()
     }
 
     /** 在线的在前，再按名称排列。 */

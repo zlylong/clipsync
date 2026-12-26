@@ -431,13 +431,18 @@ class SyncService : Service() {
         val keys = keys ?: return
         if (type == "devices") {
             val list = frame.getJSONArray("list")
-            SyncState.devices = Devices.sorted((0 until list.length()).mapNotNull { openDevice(keys, list.getJSONObject(it)) })
+            setDevices((0 until list.length()).mapNotNull { openDevice(keys, list.getJSONObject(it)) })
             // 中转支持设备列表，告诉其他设备本机已上线。
             socket?.send(Devices.hello(keys, prefs.deviceId, deviceName(this)))
         } else {
             val device = openDevice(keys, frame) ?: return
-            SyncState.devices = Devices.sorted(SyncState.devices.filter { it.id != device.id } + device)
+            setDevices(SyncState.devices.filter { it.id != device.id } + device)
         }
+    }
+
+    private fun setDevices(devices: List<Device>) {
+        SyncState.devices = Devices.sorted(devices)
+        prefs.devices = SyncState.devices
     }
 
     /** 本机的信息和解不开的信息都不列出。 */
@@ -642,9 +647,10 @@ class SyncService : Service() {
         fun submitFile(context: Context, name: String, size: Long, data: InputStream, to: List<String>): Int? =
             submit(context, Outgoing.Data(false, name, size, data, to))
 
-        fun submitImage(context: Context, image: ByteArray): Int? {
+        /** 图片会进入接收设备的剪贴板。[to] 为空表示所有设备。 */
+        fun submitImage(context: Context, image: ByteArray, to: List<String>): Int? {
             val name = context.getString(R.string.image)
-            return submit(context, Outgoing.Data(true, name, image.size.toLong(), ByteArrayInputStream(image)))
+            return submit(context, Outgoing.Data(true, name, image.size.toLong(), ByteArrayInputStream(image), to))
         }
 
         private fun submit(context: Context, item: Outgoing): Int? {

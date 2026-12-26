@@ -18,6 +18,7 @@ class Prefs(context: Context) {
                 .putString("key", value?.key)
                 .remove("lastTs")
                 .remove("received")
+                .remove("devices")
                 .apply()
         }
 
@@ -39,6 +40,11 @@ class Prefs(context: Context) {
     var folder: String?
         get() = store.getString("folder", null)
         set(value) = store.edit().putString("folder", value).apply()
+
+    /** 最近一次从中转得知的其他设备，见 [Devices.fromJson]。 */
+    var devices: List<Device>
+        get() = Devices.fromJson(store.getString("devices", null))
+        set(value) = store.edit().putString("devices", Devices.toJson(value)).apply()
 
     /** 是否每天检查一次新版本。 */
     var updates: Boolean

@@ -10,6 +10,10 @@ fun deviceName(context: Context): String =
     Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)?.trim()?.takeIf { it.isNotEmpty() }
         ?: Build.MODEL
 
+/** 其他设备。同步服务还没连上中转时（例如刚被系统重新启动），使用上次保存的列表。 */
+fun knownDevices(context: Context): List<Device> =
+    SyncState.devices.ifEmpty { Devices.sorted(Prefs(context).devices) }
+
 /** 例如“办公室电脑 · Windows · 在线”。 */
 fun describeDevice(context: Context, device: Device): String {
     val state = if (device.online) {
