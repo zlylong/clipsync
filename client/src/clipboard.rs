@@ -5,7 +5,12 @@ use std::time::Duration;
 use anyhow::{anyhow, Context};
 use arboard::{Clipboard, Error, ImageData};
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageReader};
+use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageReader, Limits};
+
+/// 收到的图片每边最多这么多像素，解码时最多占用这么多内存；8K 的截图远小于此。
+/// 没有上限的话，一个很小的文件可以声称自己是一张极大的图片，把内存占满。
+const MAX_IMAGE_SIDE: u32 = 16_384;
+const MAX_IMAGE_MEMORY: u64 = 256 * 1024 * 1024;
 
 pub enum Read {
     /// 自上次读取后没有变化。
@@ -40,7 +45,13 @@ impl Image {
 
     /// 手机可能发来 JPEG，其中的旋转信息需要应用到像素上。
     pub fn decode(data: &[u8]) -> anyhow::Result<Self> {
-        let mut decoder = ImageReader::new(Cursor::new(data)).with_guessed_format()?.into_decoder()?;
+        let mut reader = ImageReader::new(Cursor::new(data)).with_guessed_format()?;
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(MAX_IMAGE_SIDE);
+        limits.max_image_height = Some(MAX_IMAGE_SIDE);
+        limits.max_alloc = Some(MAX_IMAGE_MEMORY);
+        reader.limits(limits);
+        let mut decoder = reader.into_decoder()?;
         let orientation = decoder.orientation()?;
         let mut image = DynamicImage::from_decoder(decoder)?;
         image.apply_orientation(orientation);
@@ -541,6 +552,9 @@ pub(crate) mod tests {
         assert_eq!(decoded, image);
         assert_eq!(decoded.fingerprint(), image.fingerprint());
         assert!(Image::decode(b"not an image").is_err());
+        // 超过上限的图片不解码。
+        let wide = Image { width: 20_000, height: 1, pixels: vec![0; 80_000] };
+        assert!(Image::decode(&wide.encode().unwrap()).is_err());
     }
 
     /// 会改写系统剪贴板，所以只在 CI 中执行。

@@ -15,7 +15,9 @@ use ureq::Agent;
 use crate::clipboard::Image;
 use crate::config::{config_dir, Config};
 use crate::log::log;
-use crate::protocol::{chunk_count, decode_key, now_ms, random_id, Keys, Meta, CHUNK, MAX_FILE};
+use crate::protocol::{
+    chunk_count, decode_key, is_direction_mark, now_ms, random_id, Keys, Meta, CHUNK, MAX_FILE,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 const ATTEMPTS: u32 = 4;
@@ -328,6 +330,7 @@ fn receive_file(
                 let _ = fs::remove_file(&path);
                 return Err(error).context("无法保存");
             }
+            mark_downloaded(&path);
             Ok(Some(path))
         })();
         if !matches!(saved, Ok(Some(_))) {
@@ -431,6 +434,18 @@ fn reserve(folder: &Path, name: &str) -> Result<PathBuf> {
     bail!("重名的文件太多")
 }
 
+/// 标记为来自其他电脑，与浏览器下载的文件一样：打开其中的程序或文档之前，Windows 会先提醒。
+/// 文件系统不支持这种标记时（例如 exFAT 的 U 盘）就没有。
+#[cfg(windows)]
+fn mark_downloaded(path: &Path) {
+    let mut stream = path.as_os_str().to_os_string();
+    stream.push(":Zone.Identifier");
+    let _ = fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+}
+
+#[cfg(not(windows))]
+fn mark_downloaded(_path: &Path) {}
+
 /// 拆成主名和扩展名，后者包含点号。
 fn split_extension(name: &str) -> (&str, &str) {
     match name.rfind('.') {
@@ -445,7 +460,7 @@ fn safe_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let clean: String = base
         .chars()
-        .map(|c| if c.is_control() || r#"<>:"|?*"#.contains(c) { '_' } else { c })
+        .map(|c| if c.is_control() || is_direction_mark(c) || r#"<>:"|?*"#.contains(c) { '_' } else { c })
         .collect();
     // Windows 会忽略结尾的点和空格。
     let clean = clean.trim_start().trim_end_matches(['.', ' ']);
@@ -517,8 +532,21 @@ mod tests {
         assert_eq!(safe_name("con.txt"), "_con.txt");
         assert_eq!(safe_name("COM1"), "_COM1");
         assert_eq!(safe_name("console.txt"), "console.txt");
+        // 不让文件名显示成别的样子。
+        assert_eq!(safe_name("photo\u{202E}gpj.exe"), "photo_gpj.exe");
         let long = safe_name(&format!("{}.txt", "长".repeat(200)));
         assert!(long.len() <= 180 && long.ends_with("长.txt"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn received_files_are_marked_as_downloaded() {
+        let path = std::env::temp_dir().join(format!("clipsync-mark-{}.txt", random_id().unwrap()));
+        fs::write(&path, "x").unwrap();
+        mark_downloaded(&path);
+        let mark = fs::read_to_string(format!("{}:Zone.Identifier", path.display()));
+        fs::remove_file(&path).unwrap();
+        assert!(mark.unwrap().contains("ZoneId=3"));
     }
 
     #[test]

@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 
 use crate::autostart::command;
-use crate::config::config_dir;
+use crate::config::{config_dir, create_config_dir};
 
 /// 持有期间独占；进程退出（包括崩溃）时由系统自动释放。
 pub struct Guard {
@@ -62,8 +62,7 @@ fn wait_for_lock() -> Result<Option<Guard>> {
 }
 
 pub fn try_acquire() -> Result<Option<Guard>> {
-    let dir = config_dir()?;
-    fs::create_dir_all(&dir)?;
+    let dir = create_config_dir()?;
     let lock = File::options()
         .create(true)
         .truncate(false)
@@ -79,13 +78,25 @@ pub fn try_acquire() -> Result<Option<Guard>> {
     }
 }
 
-/// 只在锁被占用时调用，此时 PID 文件一定属于仍在运行的实例。
+/// 该进程运行的程序是不是本程序（clipsync 或 clipsync-gui）。只用于 Linux。
+fn is_clipsync(pid: &str) -> bool {
+    fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|program| {
+        program.file_name().is_some_and(|name| name.to_string_lossy().starts_with("clipsync"))
+    })
+}
+
+/// 只在锁被占用时调用，此时 PID 文件属于仍在运行的实例。但它可能恰好在这时退出，
+/// 进程号随即被别的程序占用，所以结束之前还要确认那确实是本程序。
 fn kill_running() -> Result<()> {
     let pid: u32 = fs::read_to_string(config_dir()?.join("clipsync.pid"))?.trim().parse()?;
     let pid = pid.to_string();
     let output = if cfg!(windows) {
-        command("taskkill").args(["/F", "/PID", &pid]).output()?
+        // 加上这个条件后，进程不是本程序时 taskkill 什么也不做。
+        command("taskkill").args(["/F", "/PID", &pid, "/FI", "IMAGENAME eq clipsync*"]).output()?
     } else {
+        if !is_clipsync(&pid) {
+            bail!("进程 {pid} 不是 clipsync");
+        }
         command("kill").arg(&pid).output()?
     };
     if !output.status.success() {

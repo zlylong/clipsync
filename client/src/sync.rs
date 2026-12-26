@@ -33,6 +33,8 @@ const ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const SLOWEST_UPLOAD: u64 = 20;
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const SEEN_LIMIT: usize = 64;
+/// 文件的密文在中转只保留很短的时间。声称是这么久以前发出的文件，只可能是被重新发来的。
+const MAX_FILE_AGE: u64 = 7 * 24 * 3600 * 1000;
 /// 连续这么多次无法访问剪贴板（约 10 秒）就认为图形会话已经结束。
 const MAX_CLIPBOARD_FAILURES: u32 = 25;
 
@@ -404,7 +406,7 @@ impl<'a> Engine<'a> {
             return Ok(());
         }
 
-        let clip = Clip { ts: now_ms(), dev: self.device.clone(), text };
+        let clip = Clip { ts: self.next_ts(), dev: self.device.clone(), text };
         if self.send {
             match self.keys.seal(&clip) {
                 Ok((id, frame)) => {
@@ -434,12 +436,18 @@ impl<'a> Engine<'a> {
         self.unwritten = None;
         self.last_image = fingerprint;
         self.last_text = None;
-        self.last_change = now_ms();
+        self.last_change = self.next_ts();
         if self.send {
             self.pending = None;
             self.image_status.wanted.store(self.last_change, Ordering::Relaxed);
             let _ = self.uploads.send((image, self.last_change));
         }
+    }
+
+    /// 本机新复制的内容的时间，总是晚于已知的所有内容。这样即使各设备的时钟略有出入，
+    /// 接收方也分得清先后，并且可以一律拒绝更早的内容，包括中转重新发来的旧内容。
+    fn next_ts(&self) -> u64 {
+        now_ms().max(self.last_change + 1)
     }
 
     /// 其他设备在 `ts` 时复制了新内容：本机更早复制的内容不必再发。
@@ -540,7 +548,7 @@ impl<'a> Engine<'a> {
                 match self.keys.open(&frame) {
                     Ok(clip) => {
                         self.supersede(clip.ts);
-                        self.apply(clip, frame.replay);
+                        self.apply(clip);
                     }
                     Err(error) => log(format!("忽略一条消息：{error:#}")),
                 }
@@ -598,8 +606,13 @@ impl<'a> Engine<'a> {
 
     fn queue_download(&mut self, frame: Frame, meta: Meta) {
         let image = frame.t == "image";
-        // 补收的图片若早于本机最后一次复制，就不覆盖。
-        let outdated = image && (!self.images || (frame.replay && meta.ts <= self.last_change));
+        // 图片若不晚于本机最后一次复制，就不覆盖：它可能是补收的，也可能是中转重新发来的。
+        let outdated = image && (!self.images || meta.ts <= self.last_change);
+        // 很久以前的文件同样只可能是重新发来的；接收记录中已经没有它，会再保存一份。
+        let stale = !image && meta.ts.saturating_add(MAX_FILE_AGE) < now_ms();
+        if stale {
+            return log("忽略一个很久以前的文件");
+        }
         // 指定了接收设备的文件，只由它们下载。
         let addressed = meta.to.is_empty() || meta.to.contains(&self.id);
         if meta.from != self.id && !outdated && addressed {
@@ -608,12 +621,12 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn apply(&mut self, clip: Clip, replay: bool) {
+    fn apply(&mut self, clip: Clip) {
         if !self.receive {
             return;
         }
-        // 补收的内容若早于本机最后一次复制，就不覆盖。
-        if replay && clip.ts <= self.last_change {
+        // 不晚于本机最后一次复制的内容不覆盖：它可能是补收的，也可能是中转重新发来的旧内容。
+        if clip.ts <= self.last_change {
             return;
         }
         self.unwritten = None;

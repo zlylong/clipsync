@@ -22,8 +22,10 @@ use crate::log::log;
 use crate::protocol::{hex, random_id};
 
 const RELEASES: &str = "https://github.com/zlylong/clipsync/releases";
-/// 测试时用来代替上面的地址。
+/// 测试时用来代替上面的地址，见 [`test_setting`]。
 const RELEASES_VARIABLE: &str = "CLIPSYNC_RELEASES_URL";
+/// 程序旁边有这个文件时，测试用的两个环境变量才有效。
+const TEST_MARKER: &str = "clipsync-test-updates";
 /// 登录后先让同步连接上，再检查更新。
 /// 版本信息要有其中一个公钥的签名（Ed25519，十六进制）。私钥不在仓库里，发布时由 scripts/clients.py 签名。
 /// 更换密钥时，先用旧密钥发布一个同时列出新旧公钥的版本。
@@ -62,8 +64,15 @@ pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+/// 测试用的环境变量的值。只有程序旁边有标记文件时才理会它们：能放这个文件的人本来就能替换程序，
+/// 而只能改环境变量的人不能借此让本程序安装别处来的更新。
+fn test_setting(variable: &str) -> Option<String> {
+    let marker = std::env::current_exe().ok()?.with_file_name(TEST_MARKER);
+    marker.exists().then(|| std::env::var(variable).ok()).flatten()
+}
+
 fn releases_url() -> String {
-    std::env::var(RELEASES_VARIABLE).unwrap_or_else(|_| RELEASES.to_string())
+    test_setting(RELEASES_VARIABLE).unwrap_or_else(|| RELEASES.to_string())
 }
 
 /// 查询最新版本；已是最新时返回 None。
@@ -75,8 +84,8 @@ pub fn check() -> Result<Option<Release>> {
 }
 
 fn keys() -> Vec<String> {
-    match (std::env::var(RELEASES_VARIABLE), std::env::var(KEY_VARIABLE)) {
-        (Ok(_), Ok(key)) => vec![key],
+    match (test_setting(RELEASES_VARIABLE), test_setting(KEY_VARIABLE)) {
+        (Some(_), Some(key)) => vec![key],
         _ => KEYS.iter().map(|key| key.to_string()).collect(),
     }
 }
@@ -418,6 +427,15 @@ mod tests {
         // 没有签名的旧格式。
         assert!(verified(text.as_bytes(), &public(&ours)).is_err());
         assert!(verified(b"", &public(&ours)).is_err());
+    }
+
+    /// 测试程序旁边没有标记文件。
+    #[test]
+    fn test_settings_need_the_marker() {
+        std::env::set_var(RELEASES_VARIABLE, "http://127.0.0.1:1");
+        std::env::set_var(KEY_VARIABLE, "00");
+        assert_eq!(releases_url(), RELEASES);
+        assert_eq!(keys(), KEYS);
     }
 
     #[test]

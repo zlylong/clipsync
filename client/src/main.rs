@@ -149,7 +149,7 @@ fn send(args: &[&str]) -> Result<()> {
 fn list_devices() -> Result<()> {
     let devices = sync::devices(&Config::load()?)?;
     if devices.is_empty() {
-        println!("还没有其他设备连接过这个中转（30 天内）");
+        println!("最近 7 天没有其他设备连接过这个中转");
     }
     for device in &devices {
         println!("{}  {}  {}  {}", device.name, os_name(&device.os), status(device), device.id);

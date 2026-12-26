@@ -110,7 +110,7 @@ impl Config {
 
     pub fn save(&self) -> Result<PathBuf> {
         let path = config_path()?;
-        fs::create_dir_all(config_dir()?)?;
+        create_config_dir()?;
         write_private(&path, &serde_json::to_vec_pretty(self)?)
             .with_context(|| format!("无法写入 {}", path.display()))?;
         Ok(path)
@@ -126,6 +126,26 @@ pub fn config_dir() -> Result<PathBuf> {
         return Ok(dir);
     }
     Ok(user_config_base()?.join("clipsync"))
+}
+
+/// 创建配置目录。其中除了密钥还有日志、接收记录和待发送文件的路径，Linux 上不让其他用户查看。
+/// 用 CLIPSYNC_CONFIG_DIR 另外指定的目录由用户自己管理，不改它的权限。
+pub fn create_config_dir() -> Result<PathBuf> {
+    let dir = config_dir()?;
+    fs::create_dir_all(&dir)?;
+    if std::env::var_os("CLIPSYNC_CONFIG_DIR").is_none() {
+        make_private(&dir);
+    }
+    Ok(dir)
+}
+
+/// Windows 的 %APPDATA% 默认只有本用户能访问。
+fn make_private(_dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(_dir, fs::Permissions::from_mode(0o700));
+    }
 }
 
 /// 浏览器组件的缓存目录：体积较大，不放进会漫游的 %APPDATA%。
@@ -318,6 +338,19 @@ mod tests {
             assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
         fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_config_folder_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = std::env::temp_dir().join(format!("clipsync-private-{}", random_id().unwrap()));
+        fs::create_dir(&folder).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        make_private(&folder);
+        let mode = fs::metadata(&folder).unwrap().permissions().mode() & 0o777;
+        fs::remove_dir(&folder).unwrap();
+        assert_eq!(mode, 0o700);
     }
 
     #[test]

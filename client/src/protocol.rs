@@ -144,7 +144,9 @@ impl Keys {
     }
 
     pub fn open(&self, frame: &Frame) -> Result<Clip> {
-        Ok(serde_json::from_slice(&self.open_frame(&frame.id, frame)?)?)
+        let mut clip: Clip = serde_json::from_slice(&self.open_frame(&frame.id, frame)?)?;
+        clip.dev = clean_name(&clip.dev);
+        Ok(clip)
     }
 
     /// 本机的信息，连接中转后发送。名称等内容加密，中转只看到随机标识。
@@ -163,7 +165,7 @@ impl Keys {
     pub fn open_device(&self, frame: &DeviceFrame) -> Result<Device> {
         let plain = self.open_parts(&device_label(&frame.dev), &frame.n, &frame.c)?;
         let info: DeviceInfo = serde_json::from_slice(&plain)?;
-        let name: String = info.name.trim().chars().take(MAX_DEVICE_NAME).collect();
+        let name = clean_name(&info.name);
         Ok(Device { id: frame.dev.clone(), name, os: info.os, online: frame.online, seen: frame.seen })
     }
 
@@ -175,7 +177,9 @@ impl Keys {
     }
 
     pub fn open_meta(&self, frame: &Frame) -> Result<Meta> {
-        Ok(serde_json::from_slice(&self.open_frame(&meta_label(&frame.id), frame)?)?)
+        let mut meta: Meta = serde_json::from_slice(&self.open_frame(&meta_label(&frame.id), frame)?)?;
+        meta.dev = clean_name(&meta.dev);
+        Ok(meta)
     }
 
     /// 加密一块数据，nonce 放在密文之前。`label` 说明它的用途和位置，解密时必须相同。
@@ -223,6 +227,17 @@ fn meta_label(id: &str) -> String {
 /// 把设备标识纳入校验，中转无法把一台设备的名称换给另一台。
 fn device_label(dev: &str) -> String {
     format!("{dev}/device")
+}
+
+/// 其他设备提供的名称会出现在界面、通知、日志和终端中：去掉控制字符，并限制长度。
+pub fn clean_name(name: &str) -> String {
+    let visible: String = name.chars().filter(|c| !c.is_control() && !is_direction_mark(*c)).collect();
+    visible.trim().chars().take(MAX_DEVICE_NAME).collect()
+}
+
+/// 改变文字方向的不可见字符。它能让名称显示得与实际不同，例如把“gpj.exe”显示成“exe.jpg”。
+pub fn is_direction_mark(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 /// 在线的在前，再按名称排列。
@@ -420,6 +435,22 @@ mod tests {
         assert_eq!(device, Device { id: ID.into(), name: "办公室电脑".into(), os: "windows".into(), online: true, seen: 5 });
         // 中转把这份信息说成另一台设备的，无法通过校验。
         assert!(keys.open_device(&frame("ffeeddccbbaa99887766554433221100")).is_err());
+    }
+
+    #[test]
+    fn names_from_other_devices_are_cleaned() {
+        assert_eq!(clean_name("  办公室电脑  "), "办公室电脑");
+        assert_eq!(clean_name("a\x1b[31mb\r\nc\u{202E}d"), "a[31mbcd");
+        assert_eq!(clean_name(&"长".repeat(100)).chars().count(), MAX_DEVICE_NAME);
+        let keys = keys();
+        let clip = Clip { ts: 1, dev: format!("电脑\n{}", "x".repeat(100)), text: "t".into() };
+        let frame: Frame = serde_json::from_str(&keys.seal(&clip).unwrap().1).unwrap();
+        let opened = keys.open(&frame).unwrap();
+        assert_eq!((opened.dev.chars().count(), opened.dev.starts_with("电脑x")), (MAX_DEVICE_NAME, true));
+        let meta = Meta { ts: 1, dev: "手机\u{0007}".into(), from: "b".into(), name: "x".into(), size: 0, to: vec![] };
+        let (n, c) = keys.seal_meta(ID, &meta).unwrap();
+        let frame = Frame { t: "file".into(), id: ID.into(), n, c, replay: false };
+        assert_eq!(keys.open_meta(&frame).unwrap().dev, "手机");
     }
 
     #[test]

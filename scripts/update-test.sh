@@ -75,6 +75,8 @@ for program in $programs; do
   { cat "$app/$program"; printf 'newer'; } > "$tmp/new/$program"
   chmod +x "$tmp/new/$program"
 done
+# 有这个文件，程序才理会上面两个测试用的环境变量。
+touch "$app/clipsync-test-updates"
 updated() { for program in $programs; do cmp "$app/$program" "$tmp/new/$program" || return 1; done; }
 untouched() { for program in $programs; do cmp "$app/$program" "$(dirname "$bin")/$program" || return 1; done; }
 
@@ -143,7 +145,7 @@ if [ "${OS:-}" = Windows_NT ]; then
 fi
 wait_for "the client was restarted" restarted
 check "only the new one is running" says "已停止" "$app/$name" stop
-check "no temporary files are left" test -z "$(ls -A "$app" | grep -vE '^clipsync(w?\.exe|-gui)?$')"
+check "no temporary files are left" test -z "$(ls -A "$app" | grep -vE '^clipsync(w?\.exe|-gui|-test-updates)?$')"
 
 if [ "${OS:-}" != Windows_NT ] && dpkg -S "$bin" > /dev/null 2>&1; then
   mkdir -p "$tmp/source/client" "$tmp/source/scripts"
@@ -152,7 +154,9 @@ if [ "${OS:-}" != Windows_NT ] && dpkg -S "$bin" > /dev/null 2>&1; then
   cp "$root/scripts/build-deb.sh" "$tmp/source/scripts/"
   bash "$tmp/source/scripts/build-deb.sh" "$tmp/new" amd64 "$release" > /dev/null
   publish 99.0.0
+  sudo touch "$(dirname "$bin")/clipsync-test-updates"
   check "update the deb package" says "已更新到 99.0.0" "$bin" update
+  sudo rm "$(dirname "$bin")/clipsync-test-updates"
   check "the package manager knows the new version" test "$(dpkg-query -W -f '${Version}' clipsync)" = 99.0.0
   for program in $programs; do
     check "the installed $program was replaced" cmp "$(dirname "$bin")/$program" "$tmp/new/$program"
