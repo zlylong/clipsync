@@ -90,15 +90,28 @@ export default {
 
 /** 一个密钥对应一个房间。只转发密文，服务端无法解密。 */
 export class Room extends DurableObject<Env> {
+  /**
+   * 表是否已经建好。房间只在第一次保存内容时才建表：任何格式正确的令牌都对应一个房间，
+   * 如果一连接就建表，随便试一个令牌都会留下一份永远不会清理的存储。
+   */
+  private tables: boolean;
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     // 心跳由运行时直接应答，不会唤醒休眠中的对象。
     // 客户端还依赖一点：连接时补发的内容总是先于第一个 pong 到达。
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
-    this.createTables();
+    const existing = ctx.storage.sql
+      .exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('files', 'chunks', 'devices')")
+      .toArray();
+    this.tables = existing.length > 0;
+    // 旧版本建过表的房间可能还缺后来加入的表。
+    if (this.tables) this.createTables();
   }
 
+  /** 保存内容之前调用。 */
   private createTables(): void {
+    this.tables = true;
     this.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS files (
         id TEXT PRIMARY KEY, t TEXT, n TEXT, c TEXT,
@@ -130,11 +143,13 @@ export class Room extends DurableObject<Env> {
     if (latest && latest.expires > now) {
       server.send(JSON.stringify({ ...latest.clip, replay: true }));
     }
-    const files = this.ctx.storage.sql.exec<FileRow>(
-      "SELECT id, t, n, c FROM files WHERE ready = 1 AND expires > ? ORDER BY expires",
-      now,
-    );
-    for (const file of files) server.send(JSON.stringify({ ...file, replay: true }));
+    if (this.tables) {
+      const files = this.ctx.storage.sql.exec<FileRow>(
+        "SELECT id, t, n, c FROM files WHERE ready = 1 AND expires > ? ORDER BY expires",
+        now,
+      );
+      for (const file of files) server.send(JSON.stringify({ ...file, replay: true }));
+    }
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -191,6 +206,7 @@ export class Room extends DurableObject<Env> {
     const now = Date.now();
     const previous = (ws.deserializeAttachment() as Attachment | null)?.dev;
     ws.serializeAttachment({ dev: hello.dev } satisfies Attachment);
+    this.createTables();
     const sql = this.ctx.storage.sql;
     sql.exec(
       `INSERT INTO devices (dev, n, c, seen) VALUES (?1, ?2, ?3, ?4)
@@ -216,7 +232,7 @@ export class Room extends DurableObject<Env> {
   }
 
   private wentOffline(dev: string, closing: WebSocket): void {
-    if (this.onlineDevices(closing).has(dev)) return;
+    if (!this.tables || this.onlineDevices(closing).has(dev)) return;
     const sql = this.ctx.storage.sql;
     const now = Date.now();
     const [row] = sql
@@ -237,6 +253,7 @@ export class Room extends DurableObject<Env> {
   }
 
   private knownDevices(now: number): object[] {
+    if (!this.tables) return [];
     const online = this.onlineDevices();
     return this.ctx.storage.sql
       .exec<DeviceRow>("SELECT dev, n, c, seen FROM devices WHERE seen > ? ORDER BY seen DESC", now - this.deviceTtl())
@@ -270,6 +287,7 @@ export class Room extends DurableObject<Env> {
   }
 
   private readChunk(id: string, index: number): Response {
+    if (!this.tables) return new Response("not found\n", { status: 404 });
     const [row] = this.ctx.storage.sql
       .exec<{ data: ArrayBuffer }>(
         `SELECT data FROM chunks JOIN files ON files.id = chunks.file
@@ -287,6 +305,7 @@ export class Room extends DurableObject<Env> {
     const data = await readBody(request, MAX_CHUNK);
     if (data instanceof Response) return data;
 
+    this.createTables();
     const sql = this.ctx.storage.sql;
     const expires = Date.now() + ttl * 1000;
     const [file] = sql.exec<{ ready: number }>("SELECT ready FROM files WHERE id = ?", id).toArray();
@@ -314,6 +333,7 @@ export class Room extends DurableObject<Env> {
     const info = parseFileInfo(new TextDecoder().decode(body));
     if (!info) return new Response("invalid file info\n", { status: 400 });
 
+    this.createTables();
     const sql = this.ctx.storage.sql;
     const [file] = sql.exec<{ ready: number }>("SELECT ready FROM files WHERE id = ?", id).toArray();
     // 客户端没收到上次的应答而重试；已经通知过，不必重复。
@@ -383,6 +403,8 @@ export class Room extends DurableObject<Env> {
 
   async alarm(): Promise<void> {
     const now = Date.now();
+    // 只保存过文本的房间没有表，下面的清理要用到它们。
+    this.createTables();
     const sql = this.ctx.storage.sql;
     const expired = sql.exec<{ id: string }>("SELECT id FROM files WHERE expires <= ?", now).toArray();
     for (const file of expired) this.deleteFile(file.id);
@@ -402,9 +424,9 @@ export class Room extends DurableObject<Env> {
     if (times.length > 0) {
       await this.ctx.storage.setAlarm(Math.min(...times));
     } else {
-      // 全部清空后不再占用存储。
+      // 全部清空后不再占用存储；下次保存内容时再建表。
       await this.ctx.storage.deleteAll();
-      this.createTables();
+      this.tables = false;
     }
   }
 }
