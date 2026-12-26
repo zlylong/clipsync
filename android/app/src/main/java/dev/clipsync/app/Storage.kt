@@ -94,7 +94,7 @@ class Storage(private val context: Context) {
         /** 对方提供的文件名不可信：去掉路径，并替换不允许的字符。 */
         fun safeName(name: String): String {
             val clean = name.substringAfterLast('/').substringAfterLast('\\')
-                .map { if (it.isISOControl() || it in "<>:\"|?*") '_' else it }
+                .map { if (it.isISOControl() || isDirectionMark(it) || it in "<>:\"|?*") '_' else it }
                 .joinToString("")
                 .trim()
                 .trimEnd('.', ' ')

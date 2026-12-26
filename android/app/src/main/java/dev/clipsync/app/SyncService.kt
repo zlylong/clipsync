@@ -281,7 +281,7 @@ class SyncService : Service() {
         val keys = keys ?: return
         if (!manual && text == lastText) return
 
-        val now = System.currentTimeMillis()
+        val now = nextTs()
         val plain = JSONObject().put("ts", now).put("dev", deviceName(this)).put("text", text).toString()
         val id = Keys.random(16).joinToString("") { "%02x".format(it) }
         val nonce = Keys.random(12)
@@ -303,6 +303,12 @@ class SyncService : Service() {
         flush()
         if (!connected) announce(R.string.toast_queued)
     }
+
+    /**
+     * 本机新发出的内容的时间，总是晚于已知的所有内容。这样即使各设备的时钟略有出入，
+     * 接收方也分得清先后，并且可以一律拒绝更早的内容，包括中转重新发来的旧内容。
+     */
+    private fun nextTs(): Long = maxOf(System.currentTimeMillis(), prefs.lastTs + 1)
 
     /** 把手动发送的结果告诉用户，每条只提示一次。 */
     private fun announce(message: Int) {
@@ -332,7 +338,8 @@ class SyncService : Service() {
 
     private fun upload(item: Outgoing.Data) {
         val files = files ?: return
-        val meta = FileMeta(System.currentTimeMillis(), deviceName(this), prefs.deviceId, item.name, item.size, item.to)
+        val ts = if (item.image) nextTs() else System.currentTimeMillis()
+        val meta = FileMeta(ts, deviceName(this), prefs.deviceId, item.name, item.size, item.to)
         // 之后补收到的旧内容不应覆盖刚发出的图片。
         if (item.image) {
             prefs.lastTs = meta.ts
@@ -404,7 +411,7 @@ class SyncService : Service() {
                     val plain = keys.decrypt(id, Keys.decode(frame.getString("n")), Keys.decode(frame.getString("c")))
                     val clip = JSONObject(String(plain))
                     supersede(clip.getLong("ts"))
-                    apply(clip.getString("text"), clip.getLong("ts"), frame.optBoolean("replay"))
+                    apply(clip.getString("text"), clip.getLong("ts"))
                 }
                 "file", "image" -> {
                     if (!isId(id)) return
@@ -414,7 +421,7 @@ class SyncService : Service() {
                     val image = frame.getString("t") == "image"
                     val meta = FileMeta.parse(String(plain))
                     if (image) supersede(meta.ts)
-                    receive(id, image, meta, frame.optBoolean("replay"))
+                    receive(id, image, meta)
                 }
             }
         } catch (error: JSONException) {
@@ -460,12 +467,15 @@ class SyncService : Service() {
         }
     }
 
-    private fun receive(id: String, image: Boolean, meta: FileMeta, replay: Boolean) {
+    private fun receive(id: String, image: Boolean, meta: FileMeta) {
         val files = files ?: return
         // 指定了接收设备的文件，只由它们下载。
         if (!meta.isFor(prefs.deviceId)) return
         if (meta.from == prefs.deviceId || id in downloading || prefs.hasReceived(id)) return
-        if (image && replay && meta.ts <= prefs.lastTs) return
+        // 图片若不晚于本机已有的内容，就不覆盖：它可能是补收的，也可能是中转重新发来的。
+        if (image && meta.ts <= prefs.lastTs) return
+        // 很久以前的文件同样只可能是重新发来的；接收记录中已经没有它，会再保存一份。
+        if (!image && meta.ts + MAX_FILE_AGE < System.currentTimeMillis()) return
         downloading += id
         val before = prefs.lastTs
         val name = if (image) getString(R.string.image) else meta.name
@@ -526,8 +536,9 @@ class SyncService : Service() {
         clipboard.setPrimaryClip(ClipData.newUri(contentResolver, "ClipSync", Storage.share(this, image)))
     }
 
-    private fun apply(text: String, ts: Long, replay: Boolean) {
-        if (replay && ts <= prefs.lastTs) return
+    private fun apply(text: String, ts: Long) {
+        // 不晚于本机已有内容的不覆盖：它可能是补收的，也可能是中转重新发来的旧内容。
+        if (ts <= prefs.lastTs) return
         prefs.lastTs = ts
         if (text == lastText) return
         lastText = text
@@ -627,6 +638,9 @@ class SyncService : Service() {
         private const val ECHO_WINDOW = 1_500L
         private const val LAUNCH_GAP = 500L
         private const val SEEN_LIMIT = 64
+
+        /** 文件的密文在中转只保留很短的时间；声称是这么久以前发出的文件不接收。 */
+        private const val MAX_FILE_AGE = 7 * 24 * 3600_000L
 
         /** 同一进程内传递，避免大文本超出 Intent 的大小限制。只在主线程访问。 */
         private var outbox: Outgoing? = null

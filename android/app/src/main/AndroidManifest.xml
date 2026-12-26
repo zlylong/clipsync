@@ -18,8 +18,11 @@
         android:name="android.permission.READ_LOGS"
         tools:ignore="ProtectedPermissions" />
 
+    <!-- allowBackup 在 Android 12 以上挡不住换机迁移，所以另外用 dataExtractionRules 排除。 -->
     <application
         android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        tools:targetApi="s"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:theme="@style/AppTheme">
@@ -42,9 +45,18 @@
             </intent-filter>
         </activity>
 
-        <!-- 透明界面：获得焦点后读取剪贴板并立即关闭，用于绕开“后台不能读剪贴板”的限制。 -->
+        <!-- 透明界面：获得焦点后读取剪贴板并立即关闭，用于绕开“后台不能读剪贴板”的限制。
+             只供本应用的通知、磁贴和自动发送使用，不对其他应用开放。 -->
         <activity
             android:name=".SendActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- 其他应用的分享和文字选择菜单。它只发送对方交来的内容，不读剪贴板。 -->
+        <activity
+            android:name=".ShareActivity"
             android:excludeFromRecents="true"
             android:exported="true"
             android:label="@string/send_to_devices"

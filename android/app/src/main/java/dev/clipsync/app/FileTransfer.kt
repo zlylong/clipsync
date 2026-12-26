@@ -10,6 +10,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -42,7 +43,8 @@ data class FileMeta(
     companion object {
         fun parse(text: String): FileMeta = JSONObject(text).run {
             val to = optJSONArray("to")?.let { array -> (0 until array.length()).map { array.getString(it) } }
-            FileMeta(getLong("ts"), getString("dev"), getString("from"), getString("name"), getLong("size"), to.orEmpty())
+            val device = cleanName(getString("dev"))
+            FileMeta(getLong("ts"), device, getString("from"), getString("name"), getLong("size"), to.orEmpty())
         }
     }
 }
@@ -106,8 +108,8 @@ class FileTransfer(private val server: String, private val keys: Keys) {
         while (true) {
             val failure = try {
                 http.newCall(request).execute().use { response ->
-                    if (response.isSuccessful) return response.body?.bytes() ?: ByteArray(0)
-                    if (response.code < 500 && response.code != 429) throw RejectedException(response.code)
+                    if (response.isSuccessful) return read(response)
+                    if (response.code < 500 && response.code != 429) throw RejectedException("HTTP ${response.code}")
                     IOException("HTTP ${response.code}")
                 }
             } catch (error: RejectedException) {
@@ -126,12 +128,21 @@ class FileTransfer(private val server: String, private val keys: Keys) {
         }
     }
 
+    /** 一块密文不会超过这个大小。不设上限的话，中转可以用一个极大的应答把内存占满。 */
+    private fun read(response: Response): ByteArray {
+        val source = response.body?.source() ?: return ByteArray(0)
+        if (source.request(MAX_RESPONSE + 1)) throw RejectedException("response too big")
+        return source.readByteArray()
+    }
+
     class TooBigException : IOException("file too big")
 
-    private class RejectedException(code: Int) : IOException("HTTP $code")
+    /** 重试也不会成功的错误。 */
+    private class RejectedException(message: String) : IOException(message)
 
     companion object {
         private const val ATTEMPTS = 4
+        private const val MAX_RESPONSE = 2L * CHUNK
         private val BINARY = "application/octet-stream".toMediaType()
 
         fun metaLabel(id: String) = "$id/meta"

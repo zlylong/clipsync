@@ -101,7 +101,7 @@ object Devices {
         val dev = frame.getString("dev")
         val plain = keys.decrypt(label(dev), Keys.decode(frame.getString("n")), Keys.decode(frame.getString("c")))
         val info = JSONObject(String(plain))
-        val name = info.getString("name").trim().let { it.take(it.offsetByCodePoints(0, minOf(MAX_NAME, it.codePointCount(0, it.length)))) }
+        val name = cleanName(info.getString("name"))
         return Device(dev, name, info.optString("os"), frame.optBoolean("online"), frame.optLong("seen"))
     }
 
@@ -124,6 +124,17 @@ object Devices {
     fun sorted(devices: Collection<Device>): List<Device> =
         devices.sortedWith(compareByDescending<Device> { it.online }.thenBy { it.name })
 }
+
+/** 其他设备提供的名称会出现在界面和通知中：去掉控制字符，并限制长度。与 Rust 端的 clean_name 对应。 */
+fun cleanName(name: String): String {
+    val visible = name.filterNot { it.isISOControl() || isDirectionMark(it) }.trim()
+    val length = minOf(Devices.MAX_NAME, visible.codePointCount(0, visible.length))
+    return visible.take(visible.offsetByCodePoints(0, length))
+}
+
+/** 改变文字方向的不可见字符。它能让名称显示得与实际不同，例如把“gpj.exe”显示成“exe.jpg”。 */
+fun isDirectionMark(char: Char): Boolean =
+    char == '\u061C' || char == '\u200E' || char == '\u200F' || char in '\u202A'..'\u202E' || char in '\u2066'..'\u2069'
 
 private val ID = Regex("[0-9a-f]{32}")
 

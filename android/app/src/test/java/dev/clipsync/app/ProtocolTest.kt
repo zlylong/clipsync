@@ -108,7 +108,18 @@ class ProtocolTest {
         assertEquals("a.exe", Storage.safeName("C:\\Windows\\a.exe"))
         assertEquals("a_b_.txt", Storage.safeName("a:b?.txt"))
         assertEquals("file", Storage.safeName(".."))
+        // 不让文件名显示成别的样子。
+        assertEquals("photo_gpj.exe", Storage.safeName("photo\u202Egpj.exe"))
         assertEquals("长".repeat(60) + ".txt", Storage.safeName("长".repeat(200) + ".txt"))
+    }
+
+    @Test
+    fun cleansNamesFromOtherDevices() {
+        assertEquals("办公室电脑", cleanName("  办公室电脑  "))
+        assertEquals("a[31mbcd", cleanName("a\u001b[31mb\r\nc\u202Ed"))
+        assertEquals(Devices.MAX_NAME, cleanName("长".repeat(100)).length)
+        val meta = FileMeta(1, "手机\u0007", "b", "x", 0)
+        assertEquals("手机", FileMeta.parse(meta.toJson()).device)
     }
 
     @Test
